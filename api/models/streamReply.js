@@ -12,6 +12,7 @@ const streamReplySchema = new mongoose.Schema(
 		author_role: String,
 		content: String,
 		status: { type: String, default: "published" },
+		hidden_by_post_author: { type: Boolean, default: false },
 		like_count: { type: Number, default: 0 },
 		restream_count: { type: Number, default: 0 },
 		bookmark_count: { type: Number, default: 0 },

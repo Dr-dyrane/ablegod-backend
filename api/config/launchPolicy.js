@@ -7,6 +7,17 @@ const isStreamPublishingEnabled = () =>
     process.env.ABLEGOD_STREAM_MODERATION_ENABLED === "true" &&
     process.env.ABLEGOD_STREAM_PUBLISHING_ENABLED === "true";
 
+const isStreamReplyVisibilityEnabled = () => process.env.ABLEGOD_STREAM_REPLY_VISIBILITY_ENABLED === "true";
+
+function requireStreamReplyVisibilityEnabled(_req, res, next) {
+    if (isStreamReplyVisibilityEnabled()) return next();
+    return res.status(503).json({
+        success: false,
+        code: "STREAM_REPLY_VISIBILITY_DISABLED",
+        message: "Reply visibility controls are not available in this release.",
+    });
+}
+
 const aiDisabledMessage = "AI tools are not available in this release.";
 const streamPausedMessage = "Posting and editing are paused. You can still read Stream.";
 
@@ -33,4 +44,6 @@ module.exports = {
     isStreamPublishingEnabled,
     requireAiEnabled,
     requireStreamPublishingEnabled,
+    isStreamReplyVisibilityEnabled,
+    requireStreamReplyVisibilityEnabled,
 };

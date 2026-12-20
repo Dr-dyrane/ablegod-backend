@@ -18,8 +18,9 @@ async function run() {
     const { MONGOMS_SYSTEM_BINARY, QA_STREAM_DIST, QA_CHROMIUM_PATH } = process.env;
     assert.ok(MONGOMS_SYSTEM_BINARY && QA_STREAM_DIST, "Set MONGOMS_SYSTEM_BINARY and QA_STREAM_DIST");
     const secret = "browser-smoke-synthetic-jwt";
+    const testReplyVisibility = process.env.QA_STREAM_REPLY_VISIBILITY === "1";
     Object.assign(process.env, { JWT_SECRET: secret, ABLEGOD_AI_ENABLED: "false", ABLEGOD_STREAM_MODERATION_ENABLED: "true",
-        ABLEGOD_STREAM_PUBLISHING_ENABLED: "true", MONGOMS_RUNTIME_DOWNLOAD: "false" });
+        ABLEGOD_STREAM_PUBLISHING_ENABLED: "true", ABLEGOD_STREAM_REPLY_VISIBILITY_ENABLED:testReplyVisibility?"true":"false", MONGOMS_RUNTIME_DOWNLOAD: "false" });
     const mongo = await MongoMemoryServer.create({
         binary: {systemBinary:MONGOMS_SYSTEM_BINARY}, instance:{args:["--nounixsocket"]},
     });
@@ -131,6 +132,27 @@ async function run() {
         const reported = await require("../../api/models/streamReply").findOne({id:persisted.id});
         assert.equal(reported.metadata.moderation_status,"review");
         await writerThread.getByText("Edited by the original reply author.",{exact:true}).waitFor();
+        if (testReplyVisibility) {
+            await replyRow.getByRole("button",{name:"Reply options",exact:true}).click();
+            await replyRow.getByRole("button",{name:"Hide reply",exact:true}).click();
+            const hidden = writerThread.getByRole("button",{name:/^Hidden replies/});
+            await hidden.waitFor();
+            assert.equal((await require("../../api/models/streamReply").findOne({id:persisted.id})).hidden_by_post_author,true);
+            await reader.reload();
+            const readerThread = reader.getByRole("dialog",{name:"Thread",exact:true});
+            const readerHidden = readerThread.getByRole("button",{name:/^Hidden replies/});
+            await readerHidden.waitFor();
+            assert.equal(await readerThread.getByText("Edited by the original reply author.",{exact:true}).isVisible(),false);
+            await readerHidden.click();
+            await readerThread.getByText("Edited by the original reply author.",{exact:true}).waitFor();
+            assert.equal(await readerThread.getByRole("button",{name:"Unhide reply",exact:true}).count(),0);
+            await writerThread.getByRole("button",{name:"Undo",exact:true}).click();
+            await writerThread.getByText("Edited by the original reply author.",{exact:true}).waitFor();
+            const restored = await require("../../api/models/streamReply").findOne({id:persisted.id});
+            assert.equal(restored.hidden_by_post_author,false);
+            assert.equal(restored.metadata.moderation_status,"review");
+            console.log("PASS owner hides and undoes reply; a second account can reveal the branch but cannot manage it");
+        }
         console.log("PASS browser→Stream HTTP→disposable Mongo: reject/outage preserve draft, retry publishes, second member reads/replies/edits; private report reaches review");
     } finally {
         axios.post=restorePost;

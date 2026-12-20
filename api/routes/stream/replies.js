@@ -1,4 +1,4 @@
-const { requireStreamPublishingEnabled } = require("../../config/launchPolicy");
+const { requireStreamPublishingEnabled, requireStreamReplyVisibilityEnabled } = require("../../config/launchPolicy");
 const { v4: uuidv4 } = require("uuid");
 const {
     StreamPost, StreamReply, StreamReaction, StreamBookmark, StreamRestream, StreamReport,
@@ -170,6 +170,45 @@ function mountReplyRoutes(router, { requireFeedRead, requirePostInteract, emitNo
         } catch (error) {
             console.error("Error editing stream reply:", error);
             return res.status(500).json({ success: false, message: "Failed to edit reply" });
+        }
+    });
+
+    // Thread presentation only. It neither removes content nor changes staff moderation.
+    router.patch("/posts/:postId/replies/:replyId/visibility", requireStreamReplyVisibilityEnabled, ...requirePostInteract, async (req, res) => {
+        try {
+            const { postId, replyId } = req.params;
+            const principal = req.auth.user;
+            const principalId = String(principal?.id || "");
+            const hidden = req.body?.hidden;
+            if (typeof hidden !== "boolean") {
+                return res.status(400).json({ success: false, message: "Choose whether to hide the reply." });
+            }
+            const post = await StreamPost.findOne({ id: postId, status: "published" });
+            if (!post) return res.status(404).json({ success: false, message: "Stream post not found" });
+            if (!principalId || String(post.author_user_id || "") !== principalId) {
+                return res.status(403).json({ success: false, message: "Only the post author can change reply visibility." });
+            }
+            const circleId = String(post?.metadata?.circle_id || "");
+            if (circleId) {
+                const [circle, membership] = await Promise.all([
+                    StreamCircle.findOne({ id: circleId }), getActiveCircleMembership(circleId, principalId),
+                ]);
+                if (!canAccessCircle(circle, membership, principal)) {
+                    return res.status(403).json({ success: false, message: "You no longer have access to this circle." });
+                }
+            }
+
+            const reply = await StreamReply.findOneAndUpdate({
+                id: replyId, post_id: postId, status: "published",
+                author_user_id: { $exists: true, $nin: [principalId, ""] },
+            }, { $set: { hidden_by_post_author: hidden } }, { new: true });
+            if (!reply) {
+                return res.status(409).json({ success: false, message: "This reply’s visibility cannot be changed." });
+            }
+            return res.json({ success: true, reply: serializeReply(reply) });
+        } catch (error) {
+            console.error("Error changing reply visibility:", error);
+            return res.status(500).json({ success: false, message: "Couldn’t change reply visibility. Try again." });
         }
     });
 

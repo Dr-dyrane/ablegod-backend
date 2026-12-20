@@ -1,3 +1,4 @@
+const { isStreamReplyVisibilityEnabled } = require("../../config/launchPolicy");
 const { v4: uuidv4 } = require("uuid");
 const StreamPost = require("../../models/streamPost");
 const StreamReply = require("../../models/streamReply");
@@ -138,6 +139,9 @@ const serializeReply = (reply, options = {}) => {
         author_role: String(reply.author_role || "user"),
         content: String(reply.content || ""),
         status: String(reply.status || "published"),
+        ...(isStreamReplyVisibilityEnabled() ? {
+            hidden_by_post_author: reply.hidden_by_post_author === true,
+        } : {}),
         like_count: Number(reply.like_count || totalReactions),
         restream_count: Number(reply.restream_count || 0),
         bookmark_count: Number(reply.bookmark_count || 0),
