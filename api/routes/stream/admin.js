@@ -94,8 +94,8 @@ function mountAdminRoutes(router, { requireStreamModerate, requireStreamFeature,
             await post.save();
             return res.status(201).json({
                 success: true, message: "Report submitted", post: serializePost(post),
-                report_count: Number(metadata.report_count || 0),
-                moderation_status: String(metadata.moderation_status || ""),
+                report_count: Number(post.metadata?.report_count || 0),
+                moderation_status: String(post.metadata?.moderation_status || ""),
             });
         } catch (error) {
             console.error("Error reporting stream post:", error);
@@ -190,7 +190,7 @@ function mountAdminRoutes(router, { requireStreamModerate, requireStreamFeature,
                     return getPostCreatedAt(b.post) - getPostCreatedAt(a.post);
                 })
                 .slice(0, limit)
-                .map(({ post }) => serializePost(post));
+                .map(({ post }) => serializePost(post, { includeModerationMetadata: true }));
 
             const circleIds = Array.from(
                 new Set(
@@ -321,11 +321,11 @@ function mountAdminRoutes(router, { requireStreamModerate, requireStreamFeature,
             for (const reply of bundle.replies) await syncReplyReportSummary(reply);
             const reports = bundle.reports.map(serializeReport);
             const actions = bundle.actions.map(serializeModerationAction);
-            const replies = bundle.replies.map((reply) => serializeReply(reply));
+            const replies = bundle.replies.map((reply) => serializeReply(reply, { includeModerationMetadata: true }));
             const pendingReports = reports.filter((report) => report.status !== "resolved");
             return res.json({
                 success: true,
-                post: serializePost(bundle.post), replies, reports, actions,
+                post: serializePost(bundle.post, { includeModerationMetadata: true }), replies, reports, actions,
                 summary: {
                     report_count: pendingReports.length,
                     reply_report_count: pendingReports.filter((r) => r.target_type === "reply").length,
@@ -391,7 +391,7 @@ function mountAdminRoutes(router, { requireStreamModerate, requireStreamFeature,
             await post.save();
             return res.json({
                 success: true, message: "Moderation updated",
-                post: serializePost(post), action: serializeModerationAction(actionRecord),
+                post: serializePost(post, { includeModerationMetadata: true }), action: serializeModerationAction(actionRecord),
             });
         } catch (error) {
             console.error("Error updating stream moderation:", error);
@@ -460,7 +460,8 @@ function mountAdminRoutes(router, { requireStreamModerate, requireStreamFeature,
             }
             return res.json({
                 success: true, message: "Reply moderation updated",
-                reply: serializeReply(reply), post: post ? serializePost(post) : null,
+                reply: serializeReply(reply, { includeModerationMetadata: true }),
+                post: post ? serializePost(post, { includeModerationMetadata: true }) : null,
                 action: serializeModerationAction(actionRecord),
             });
         } catch (error) {

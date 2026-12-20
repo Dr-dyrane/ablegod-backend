@@ -44,6 +44,8 @@ const ensureMetadataObject = (record) => {
     const metadata =
         record.metadata && typeof record.metadata === "object" ? { ...record.metadata } : {};
     record.metadata = metadata;
+    // Mongoose Mixed fields do not automatically track mutations to the returned object.
+    record.markModified?.("metadata");
     return metadata;
 };
 
@@ -62,6 +64,29 @@ const getDisplayNameFromUser = (user) =>
         .trim() || user?.username || user?.email || "Member";
 
 // ─── Serializers ───
+
+const publicMetadataTextFields = [
+    "media_url", "media_type", "circle_id", "circle_slug", "circle_name",
+    "circle_visibility", "share_snapshot_url",
+];
+
+const serializeMetadata = (value, includeModerationMetadata) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+    if (includeModerationMetadata === true) return { ...value };
+
+    // Default to public content context only. New internal fields remain private.
+    const publicMetadata = {};
+    for (const key of publicMetadataTextFields) {
+        if (typeof value[key] === "string") publicMetadata[key] = value[key];
+    }
+    if (Array.isArray(value.tags)) {
+        publicMetadata.tags = value.tags.filter((tag) => typeof tag === "string");
+    }
+    for (const key of ["is_featured", "featured"]) {
+        if (typeof value[key] === "boolean") publicMetadata[key] = value[key];
+    }
+    return publicMetadata;
+};
 
 const serializePost = (post, options = {}) => {
     const reactionCounts = sanitizeReactionCounts(post.reaction_counts);
@@ -91,7 +116,7 @@ const serializePost = (post, options = {}) => {
         viewer_reaction: options.viewerReaction ? String(options.viewerReaction) : null,
         is_bookmarked: Boolean(options.viewerBookmark),
         is_restreamed: Boolean(options.viewerRestream),
-        metadata: post.metadata || {},
+        metadata: serializeMetadata(post.metadata, options.includeModerationMetadata),
         is_edited: post.edit_history && post.edit_history.length > 0,
         edit_history: post.edit_history || [],
         created_at: post.created_at,
@@ -122,7 +147,7 @@ const serializeReply = (reply, options = {}) => {
         viewer_reaction: options.viewerReaction ? String(options.viewerReaction) : null,
         is_bookmarked: Boolean(options.viewerBookmark),
         is_restreamed: Boolean(options.viewerRestream),
-        metadata: reply.metadata || {},
+        metadata: serializeMetadata(reply.metadata, options.includeModerationMetadata),
         created_at: reply.created_at,
         updated_at: reply.updated_at,
     };

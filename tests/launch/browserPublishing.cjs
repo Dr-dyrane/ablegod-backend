@@ -83,10 +83,8 @@ async function run() {
         await writer.getByRole("button",{name:"Compose",exact:true}).filter({visible:true}).first().click();
         const composer = writer.getByRole("dialog",{name:"Stream Composer"});
         const reflection = "Synthetic browser-to-database reflection.";
-        await composer.getByRole("button",{name:"Reflection",exact:true}).click();
-        await composer.getByRole("textbox",{name:"Post text"}).fill(reflection);
-        await composer.getByRole("button",{name:"Continue",exact:true}).click();
-        await composer.getByRole("button",{name:"Continue to review",exact:true}).click();
+        const composerEditor = composer.getByRole("textbox",{name:"Post text"});
+        await composerEditor.fill(reflection);
         const publish = composer.getByRole("button",{name:"Post to Stream",exact:true});
         await publish.click();
         await composer.getByRole("alert").filter({hasText:"needs a revision"}).waitFor();
@@ -94,7 +92,7 @@ async function run() {
         provider = "offline";
         await publish.click();
         await composer.getByRole("alert").filter({hasText:/Couldn’t post|wasn’t published/}).waitFor();
-        await composer.getByText(reflection,{exact:true}).waitFor();
+        assert.equal(await composerEditor.inputValue(),reflection);
         assert.equal(await StreamPost.countDocuments({content:reflection}),0);
         provider = "allow";
         await publish.click();
@@ -119,7 +117,21 @@ async function run() {
             post_id:record.id,content:"Edited by the original reply author.",
         });
         assert.equal(persisted?.author_user_id,accounts[1].id);
-        console.log("PASS browser→Stream HTTP→disposable Mongo: reject/outage preserve draft, retry publishes, second member reads/replies/edits");
+        await writer.reload();
+        const writerCard = writer.locator('[data-stream-post-id="'+record.id+'"]').first();
+        await writerCard.getByRole("button",{name:/Reply to post by/}).click();
+        const writerThread = writer.getByRole("dialog",{name:"Thread",exact:true});
+        const replyRow = writerThread.locator('[data-stream-reply-id="'+persisted.id+'"]');
+        await replyRow.getByRole("button",{name:"Reply options",exact:true}).click();
+        await replyRow.getByRole("button",{name:"Report reply",exact:true}).click();
+        const report = writer.getByRole("dialog",{name:"Report reply",exact:true});
+        await report.getByRole("radio",{name:"Spam or scam"}).check();
+        await report.getByRole("button",{name:"Send report",exact:true}).click();
+        await writer.getByRole("dialog",{name:"Report sent",exact:true}).getByRole("button",{name:"Done",exact:true}).click();
+        const reported = await require("../../api/models/streamReply").findOne({id:persisted.id});
+        assert.equal(reported.metadata.moderation_status,"review");
+        await writerThread.getByText("Edited by the original reply author.",{exact:true}).waitFor();
+        console.log("PASS browser→Stream HTTP→disposable Mongo: reject/outage preserve draft, retry publishes, second member reads/replies/edits; private report reaches review");
     } finally {
         axios.post=restorePost;
         if (browser) await browser.close();
