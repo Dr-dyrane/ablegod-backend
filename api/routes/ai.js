@@ -1,4 +1,5 @@
 const express = require("express");
+const { requireAiEnabled } = require("../config/launchPolicy");
 const AIService = require("../services/aiService");
 const User = require("../models/user");
 const StreamPost = require("../models/streamPost");
@@ -7,6 +8,7 @@ const axios = require("axios");
 const { v2: cloudinary } = require("cloudinary");
 
 const router = express.Router();
+router.use(requireAiEnabled);
 
 const DEFAULT_AI_SETTINGS = {
     openai_key: "",

@@ -249,16 +249,22 @@ class AIService {
 
     /**
      * Moderate content based on spiritual and community guidelines.
-     * SAFE DEFAULT: if all providers fail, returns is_worthy: true (never block posts silently).
+     * Publish callers opt in to a real boolean verdict. Optional trend checks keep their
+     * permissive fallback so a provider issue never blocks reading.
      */
-    static async moderateContent(content, aiSettings = {}) {
+    static async moderateContent(content, aiSettings = {}, { requireVerdict = false } = {}) {
+        const unavailable = () => requireVerdict ? null : { is_worthy: true };
+        const isUsable = (result) => !requireVerdict || typeof result?.is_worthy === "boolean";
         const { openai_key, anthropic_key, preferred_model = "gpt-4o-mini" } = aiSettings;
         const openaiModel = resolveOpenAiModel(preferred_model);
         const anthropicModel = resolveAnthropicModel(preferred_model);
         const providerOrder = resolvePreferredProviders(preferred_model);
 
-        // No keys → permissive default (moderation is optional feature)
-        if (!openai_key && !anthropic_key) return { is_worthy: true };
+        // Keep strict publishing within the 15 s browser request window, including fallback.
+        if (!openai_key && !anthropic_key) return unavailable();
+        const moderationTimeout = requireVerdict
+            ? (openai_key && anthropic_key ? 4500 : 9000)
+            : TIMEOUT_TEXT_AI;
 
         const prompt = `
             You are a spiritual moderator for "The Stream", a community of faith.
@@ -295,16 +301,17 @@ class AIService {
                                     Authorization: `Bearer ${openai_key}`,
                                     "Content-Type": "application/json",
                                 },
-                                timeout: TIMEOUT_TEXT_AI,
+                                timeout: moderationTimeout,
                             }
                         ),
-                        TIMEOUT_TEXT_AI,
+                        moderationTimeout,
                         "OpenAI moderation"
                     );
-                    return JSON.parse(response.data.choices[0].message.content);
+                    const result = JSON.parse(response.data.choices[0].message.content);
+                    if (isUsable(result)) return result;
                 } catch (error) {
                     console.error("OpenAI Moderation error:", extractProviderErrorMessage(error));
-                    if (!anthropic_key) return { is_worthy: true }; // permissive fallback
+                    if (!anthropic_key) return unavailable();
                 }
             }
 
@@ -324,24 +331,29 @@ class AIService {
                                     "anthropic-version": "2023-06-01",
                                     "Content-Type": "application/json",
                                 },
-                                timeout: TIMEOUT_TEXT_AI,
+                                timeout: moderationTimeout,
                             }
                         ),
-                        TIMEOUT_TEXT_AI,
+                        moderationTimeout,
                         "Anthropic moderation"
                     );
                     const text = response.data.content[0].text;
                     const jsonMatch = text.match(/\{.*\}/s);
-                    return jsonMatch ? JSON.parse(jsonMatch[0]) : { is_worthy: true };
+                    if (jsonMatch) {
+                        const result = JSON.parse(jsonMatch[0]);
+                        if (isUsable(result)) return result;
+                    } else if (!requireVerdict) {
+                        return unavailable();
+                    }
                 } catch (error) {
                     console.error("Anthropic Moderation error:", extractProviderErrorMessage(error));
                 }
             }
         }
 
-        // All providers failed — permissive default
-        console.warn("All moderation providers failed. Defaulting to is_worthy: true.");
-        return { is_worthy: true };
+        // No successful verdict. Do not treat a failed moderation check as approval.
+        if (!requireVerdict) console.warn("All moderation providers failed. Defaulting to is_worthy: true.");
+        return unavailable();
     }
 
     // ─── Writing Assistant ───────────────────────────────────────────────────

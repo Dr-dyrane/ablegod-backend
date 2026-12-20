@@ -1,3 +1,4 @@
+const { isAiEnabled, requireStreamPublishingEnabled } = require("../../config/launchPolicy");
 const express = require("express");
 const { v4: uuidv4 } = require("uuid");
 const { requireCapabilities } = require("../../middleware/auth");
@@ -243,7 +244,7 @@ function mountPostRoutes(router, { requireFeedRead, requirePostCreate, requirePo
             ]);
             let tags = tagsAgg.map((t) => t._id);
             // optionally vet tags with AI moderation (fail-open)
-            if (AIService && AIService.moderateContent) {
+            if (isAiEnabled() && AIService && AIService.moderateContent) {
                 const vetted = [];
                 for (const tag of tags) {
                     try {
@@ -266,7 +267,7 @@ function mountPostRoutes(router, { requireFeedRead, requirePostCreate, requirePo
     router.get("/tags/trending", ...requireFeedRead, handleTrendingTags);
 
     // ─── POST /posts — Create post (with AI moderation) ───
-    router.post("/posts", ...requirePostCreate, async (req, res) => {
+    router.post("/posts", requireStreamPublishingEnabled, ...requirePostCreate, async (req, res) => {
         try {
             const authUser = req.auth.user;
             const {
@@ -282,7 +283,8 @@ function mountPostRoutes(router, { requireFeedRead, requirePostCreate, requirePo
                 return res.status(400).json({ success: false, message: "content is required" });
             }
 
-            // AI SPIRITUAL MODERATION
+            // Only a valid moderation result can authorize a new submission.
+            let moderation;
             try {
                 const userRecord = await User.findOne({ id: authUser.id });
                 let aiSettings = userRecord?.ai_settings || {};
@@ -290,18 +292,23 @@ function mountPostRoutes(router, { requireFeedRead, requirePostCreate, requirePo
                     const admin = await User.findOne({ role: "admin" }).sort({ createdAt: 1 });
                     if (admin?.ai_settings) aiSettings = admin.ai_settings;
                 }
-                if (aiSettings.openai_key || aiSettings.anthropic_key) {
-                    const moderation = await AIService.moderateContent(normalizedContent, aiSettings);
-                    if (moderation && !moderation.is_worthy) {
-                        return res.status(400).json({
-                            success: false,
-                            code: "AI_SPIRITUAL_WARNING",
-                            message: moderation.reason || "We plead with you to act in ways that serve God and the community."
-                        });
-                    }
-                }
-            } catch (aiErr) {
-                console.error("AI Moderation Pre-check failed:", aiErr);
+                moderation = await AIService.moderateContent(normalizedContent, aiSettings, { requireVerdict: true });
+            } catch {
+                // A lookup/provider failure is operational, not a moderation rejection.
+            }
+            if (typeof moderation?.is_worthy !== "boolean") {
+                return res.status(503).json({
+                    success: false,
+                    code: "STREAM_MODERATION_UNAVAILABLE",
+                    message: "We couldn’t check this post right now. Your post wasn’t published. Please try again.",
+                });
+            }
+            if (!moderation.is_worthy) {
+                return res.status(400).json({
+                    success: false,
+                    code: "AI_SPIRITUAL_WARNING",
+                    message: moderation.reason || "We plead with you to act in ways that serve God and the community.",
+                });
             }
 
             const resolvedMediaUrl = String(media_url || mediaUrl || image_url || imageUrl || "").trim();
@@ -382,7 +389,7 @@ function mountPostRoutes(router, { requireFeedRead, requirePostCreate, requirePo
     });
 
     // ─── PATCH /posts/:id — Edit post ───
-    router.patch("/posts/:id", ...requirePostUpdate, async (req, res) => {
+    router.patch("/posts/:id", requireStreamPublishingEnabled, ...requirePostUpdate, async (req, res) => {
         try {
             const authUser = req.auth.user;
             const { id } = req.params;

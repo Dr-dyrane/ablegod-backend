@@ -1,3 +1,4 @@
+const { requireStreamPublishingEnabled } = require("../../config/launchPolicy");
 const { v4: uuidv4 } = require("uuid");
 const {
     StreamPost, StreamReply, StreamReaction, StreamBookmark, StreamRestream, StreamReport,
@@ -68,7 +69,7 @@ function mountReplyRoutes(router, { requireFeedRead, requirePostInteract, emitNo
     });
 
     // ─── POST /posts/:id/replies — Create reply ───
-    router.post("/posts/:id/replies", ...requirePostInteract, async (req, res) => {
+    router.post("/posts/:id/replies", requireStreamPublishingEnabled, ...requirePostInteract, async (req, res) => {
         try {
             const authUser = req.auth.user;
             const postId = String(req.params.id || "");
@@ -133,7 +134,7 @@ function mountReplyRoutes(router, { requireFeedRead, requirePostInteract, emitNo
     });
 
     // ─── PATCH /posts/:postId/replies/:replyId — Edit reply ───
-    router.patch("/posts/:postId/replies/:replyId", ...requirePostInteract, async (req, res) => {
+    router.patch("/posts/:postId/replies/:replyId", requireStreamPublishingEnabled, ...requirePostInteract, async (req, res) => {
         try {
             const authUser = req.auth.user;
             const { postId, replyId } = req.params;
