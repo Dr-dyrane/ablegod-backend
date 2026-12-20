@@ -4,6 +4,7 @@ const streamPostSchema = new mongoose.Schema(
 	{
 		id: { type: String, index: true, unique: true },
 		author_user_id: { type: String, index: true },
+		submission_fingerprint: { type: String, select: false },
 		author_name: String,
 		author_username: String,
 		author_avatar_url: String,

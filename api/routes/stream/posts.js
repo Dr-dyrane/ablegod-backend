@@ -1,3 +1,4 @@
+const { parsePostSubmission, loadPostSubmission, replyToPostSubmission } = require("./postSubmission");
 const { isAiEnabled, requireStreamPublishingEnabled } = require("../../config/launchPolicy");
 const express = require("express");
 const { v4: uuidv4 } = require("uuid");
@@ -275,13 +276,38 @@ function mountPostRoutes(router, { requireFeedRead, requirePostCreate, requirePo
                 intent = "Reflection", image_url, imageUrl,
                 media_url, mediaUrl, media_type, mediaType,
                 status = "published", metadata = {},
-                circle_id, circleId,
+                circle_id, circleId, post_submission_id,
             } = req.body || {};
 
             const normalizedContent = String(content || "").trim();
             if (!normalizedContent) {
                 return res.status(400).json({ success: false, message: "content is required" });
             }
+
+            const normalizedTitle = String(title || "").trim();
+            const normalizedExcerpt = String(excerpt || normalizedContent.slice(0, 180)).trim();
+            const normalizedIntent = String(intent || "Reflection");
+            const normalizedStatus = String(status || "published");
+            const resolvedMediaUrl = String(media_url || mediaUrl || image_url || imageUrl || "").trim();
+            const resolvedImageUrl = String(image_url || imageUrl || resolvedMediaUrl || "").trim();
+            const requestedMediaType = String(media_type || mediaType || "").toLowerCase();
+            const resolvedMediaType = ["video", "raw", "image"].includes(requestedMediaType) ? requestedMediaType : "image";
+            const requestedCircleIdentifier = String(circle_id || circleId || "").trim();
+            const tags = Array.isArray(metadata?.tags) ? metadata.tags.filter(tag => typeof tag === "string").sort() : [];
+            const submission = parsePostSubmission(authUser.id, post_submission_id, [
+                normalizedTitle, normalizedContent, normalizedExcerpt, normalizedIntent, normalizedStatus,
+                resolvedImageUrl, resolvedMediaUrl, resolvedMediaType, requestedCircleIdentifier, tags,
+            ]);
+            if (submission?.invalid) {
+                return res.status(400).json({ success: false, message: "Invalid post submission ID" });
+            }
+            // This request key is currently used only by the main Stream composer.
+            // Do not replay private-circle posts before their membership checks.
+            if (submission && (requestedCircleIdentifier || normalizedStatus !== "published")) {
+                return res.status(400).json({ success: false, message: "Submission IDs are for published Stream posts" });
+            }
+            const existing = await loadPostSubmission(StreamPost, submission);
+            if (existing) return replyToPostSubmission(res, existing, submission, serializePost);
 
             // Only a valid moderation result can authorize a new submission.
             let moderation;
@@ -311,15 +337,7 @@ function mountPostRoutes(router, { requireFeedRead, requirePostCreate, requirePo
                 });
             }
 
-            const resolvedMediaUrl = String(media_url || mediaUrl || image_url || imageUrl || "").trim();
-            const requestedMediaType = String(media_type || mediaType || "").toLowerCase();
-            const resolvedMediaType =
-                requestedMediaType === "video" || requestedMediaType === "raw" || requestedMediaType === "image"
-                    ? requestedMediaType
-                    : "image";
-
             const now = new Date().toISOString();
-            const requestedCircleIdentifier = String(circle_id || circleId || "").trim();
             const safeMetadata =
                 metadata && typeof metadata === "object" && !Array.isArray(metadata)
                     ? { ...metadata }
@@ -351,20 +369,21 @@ function mountPostRoutes(router, { requireFeedRead, requirePostCreate, requirePo
             // Look up user record for persistent author fields
             const userRecord = await User.findOne({ id: authUser.id });
             const post = new StreamPost({
+                ...(submission ? { _id: submission.internalId, submission_fingerprint: submission.fingerprint } : {}),
                 id: uuidv4(),
                 author_user_id: String(authUser.id),
                 author_name: getAuthDisplayName(authUser, "User"),
                 author_username: String(userRecord?.username || authUser.username || authUser.email?.split("@")[0] || ""),
                 author_avatar_url: String(userRecord?.avatar_url || userRecord?.avatarUrl || authUser.avatar_url || ""),
                 author_role: String(authUser.role || "user"),
-                intent: String(intent || "Reflection"),
-                title: String(title || "").trim(),
+                intent: normalizedIntent,
+                title: normalizedTitle,
                 content: normalizedContent,
-                excerpt: String(excerpt || normalizedContent.slice(0, 180)).trim(),
-                image_url: String(image_url || imageUrl || resolvedMediaUrl || "").trim(),
+                excerpt: normalizedExcerpt,
+                image_url: resolvedImageUrl,
                 media_url: resolvedMediaUrl,
                 media_type: resolvedMediaType,
-                status: String(status || "published"),
+                status: normalizedStatus,
                 reply_count: 0,
                 like_count: 0,
                 metadata: safeMetadata,
@@ -372,7 +391,14 @@ function mountPostRoutes(router, { requireFeedRead, requirePostCreate, requirePo
                 updated_at: now,
             });
 
-            await post.save();
+            try {
+                await post.save();
+            } catch (error) {
+                if (!submission || error?.code !== 11000) throw error;
+                const winner = await loadPostSubmission(StreamPost, submission);
+                if (!winner) throw error;
+                return replyToPostSubmission(res, winner, submission, serializePost);
+            }
             if (targetCircle) {
                 const circlePostCount = await StreamPost.countDocuments({
                     "metadata.circle_id": String(targetCircle.id),
