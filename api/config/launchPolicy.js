@@ -1,11 +1,11 @@
 /**
- * Limited launch is fail-closed. Enable the AI and Stream publishing switches
- * only after the provider/privacy and publishing prerequisites are verified.
- * A Stream write must never become an unmoderated path just because AI is off.
+ * Posting is fail-closed. Switch on Stream publishing and moderation only
+ * after the provider and privacy checks pass. Optional AI tools are separate.
  */
 const isAiEnabled = () => process.env.ABLEGOD_AI_ENABLED === "true";
 const isStreamPublishingEnabled = () =>
-    isAiEnabled() && process.env.ABLEGOD_STREAM_PUBLISHING_ENABLED === "true";
+    process.env.ABLEGOD_STREAM_MODERATION_ENABLED === "true" &&
+    process.env.ABLEGOD_STREAM_PUBLISHING_ENABLED === "true";
 
 const aiDisabledMessage = "AI tools are not available in this release.";
 const streamPausedMessage = "Posting and editing are paused. You can still read Stream.";

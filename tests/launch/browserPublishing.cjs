@@ -1,6 +1,7 @@
 /**
  * Browser to real Stream API smoke test. Requires a disposable mongod and a local
- * frontend build made with both launch flags on and VITE_API_URL=/__sandbox_api.
+ * frontend build with Stream publishing on, optional AI tools off, and
+ * VITE_API_URL=/__sandbox_api.
  * No production URLs, accounts, posts or model credentials are used.
  */
 const assert = require("node:assert/strict");
@@ -17,7 +18,7 @@ async function run() {
     const { MONGOMS_SYSTEM_BINARY, QA_STREAM_DIST, QA_CHROMIUM_PATH } = process.env;
     assert.ok(MONGOMS_SYSTEM_BINARY && QA_STREAM_DIST, "Set MONGOMS_SYSTEM_BINARY and QA_STREAM_DIST");
     const secret = "browser-smoke-synthetic-jwt";
-    Object.assign(process.env, { JWT_SECRET: secret, ABLEGOD_AI_ENABLED: "true",
+    Object.assign(process.env, { JWT_SECRET: secret, ABLEGOD_AI_ENABLED: "false", ABLEGOD_STREAM_MODERATION_ENABLED: "true",
         ABLEGOD_STREAM_PUBLISHING_ENABLED: "true", MONGOMS_RUNTIME_DOWNLOAD: "false" });
     const mongo = await MongoMemoryServer.create({
         binary: {systemBinary:MONGOMS_SYSTEM_BINARY}, instance:{args:["--nounixsocket"]},

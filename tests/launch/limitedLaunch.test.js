@@ -12,18 +12,20 @@ test("limited launch blocks AI and Stream writes before capability and data hand
     const previous = {
         ai: process.env.ABLEGOD_AI_ENABLED,
         stream: process.env.ABLEGOD_STREAM_PUBLISHING_ENABLED,
+        moderation: process.env.ABLEGOD_STREAM_MODERATION_ENABLED,
     };
-    const flags = (ai, stream) => {
+    const flags = (ai, stream, moderation) => {
         for (const [name, value] of [
             ["ABLEGOD_AI_ENABLED", ai],
             ["ABLEGOD_STREAM_PUBLISHING_ENABLED", stream],
+            ["ABLEGOD_STREAM_MODERATION_ENABLED", moderation],
         ]) {
             if (value === undefined) delete process.env[name];
             else process.env[name] = value;
         }
     };
     flags();
-    t.after(() => flags(previous.ai, previous.stream));
+    t.after(() => flags(previous.ai, previous.stream, previous.moderation));
 
     let enteredWriteHandler = 0;
     let aiCalls = 0;
@@ -95,6 +97,9 @@ test("limited launch blocks AI and Stream writes before capability and data hand
     assert.notEqual((await call("/api/ai/settings")).status, 503);
 
     flags("true", "true");
+    await assertBlocked("/api/stream/posts", "POST", "STREAM_PUBLISHING_PAUSED");
+    flags(undefined, "true", "true");
+    await assertBlocked("/api/ai/settings", "GET", "AI_DISABLED");
     assert.equal(launch.isStreamPublishingEnabled(), true);
     for (const [path, method] of writes) assert.equal((await call(path, method)).status, 418);
     assert.equal(enteredWriteHandler, 4);

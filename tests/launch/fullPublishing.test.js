@@ -12,10 +12,10 @@ test("full Stream publishing through mounted router with disposable Mongo and st
     skip: mongoBinary ? false : "Set MONGOMS_SYSTEM_BINARY to a trusted local mongod binary; this test does not download MongoDB.",
 }, async (t) => {
     const secret = "synthetic-publishing-test-secret";
-    const vars = ["ABLEGOD_AI_ENABLED", "ABLEGOD_STREAM_PUBLISHING_ENABLED", "JWT_SECRET", "MONGOMS_RUNTIME_DOWNLOAD"];
+    const vars = ["ABLEGOD_AI_ENABLED", "ABLEGOD_STREAM_PUBLISHING_ENABLED", "ABLEGOD_STREAM_MODERATION_ENABLED", "JWT_SECRET", "MONGOMS_RUNTIME_DOWNLOAD"];
     const previous = Object.fromEntries(vars.map((key) => [key, process.env[key]]));
     Object.assign(process.env, {
-        ABLEGOD_AI_ENABLED: "true", ABLEGOD_STREAM_PUBLISHING_ENABLED: "true",
+        ABLEGOD_AI_ENABLED: "false", ABLEGOD_STREAM_PUBLISHING_ENABLED: "true", ABLEGOD_STREAM_MODERATION_ENABLED: "true",
         JWT_SECRET: secret, MONGOMS_RUNTIME_DOWNLOAD: "false",
     });
     t.after(() => {
