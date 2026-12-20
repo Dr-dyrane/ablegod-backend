@@ -4,7 +4,8 @@ const router = express.Router();
 const BlogPost = require("../models/blog");
 const Subscriber = require("../models/subscriber");
 const { sendNewsletterEmail } = require("../../utils/mailer");
-const { requireAdminOrAuthor } = require("../middleware/auth");
+const { authenticateOptional, requireAdminOrAuthor } = require("../middleware/auth");
+const { PUBLISHED, PUBLIC_BLOG_FIELDS, blogReadScope, readSearchText, readTagFilter, keywordFilter } = require("../lib/blogReadPolicy");
 
 const isStreamPostPayload = (payload = {}) => {
 	try {
@@ -55,21 +56,14 @@ async function dispatchNewsletterToSubscribers({
 }
 
 // Routes
-router.get("/", async (req, res) => {
+router.get("/", authenticateOptional, async (req, res) => {
 	try {
-		// allow simple keyword search via `q` query param
-		const q = req.query.q ? String(req.query.q).trim() : null;
-		let filter = {};
-		if (q) {
-			filter = {
-				$or: [
-					{ title: { $regex: q, $options: "i" } },
-					{ content: { $regex: q, $options: "i" } },
-					{ excerpt: { $regex: q, $options: "i" } },
-				],
-			};
+		const scope = blogReadScope(req, res);
+		const q = readSearchText(req.query.q);
+		if (q === null) {
+			return res.status(400).json({ error: "Invalid search query" });
 		}
-		const posts = await BlogPost.find(filter);
+		const posts = await BlogPost.find({ ...scope.filter, ...keywordFilter(q) }, scope.select);
 		res.json(posts);
 	} catch (error) {
 		console.error("Error fetching posts:", error);
@@ -108,10 +102,11 @@ router.post("/", ...requireAdminOrAuthor, async (req, res) => {
 	}
 });
 
-router.get("/subcategory/:subcategory", async (req, res) => {
+router.get("/subcategory/:subcategory", authenticateOptional, async (req, res) => {
 	const { subcategory } = req.params;
+		const scope = blogReadScope(req, res);
 	try {
-		const posts = await BlogPost.find({ subcategory });
+		const posts = await BlogPost.find({ ...scope.filter, subcategory }, scope.select);
 		res.json(posts);
 	} catch (error) {
 		console.error("Error fetching posts by subcategory:", error);
@@ -239,7 +234,7 @@ router.post("/:id/comments", async (req, res) => {
 
 router.get("/:id/downloads", async (req, res) => {
 	try {
-		const post = await BlogPost.findOne({ id: Number(req.params.id) });
+		const post = await BlogPost.findOne({ ...PUBLISHED, id: Number(req.params.id) });
 		if (post) {
 			res.json({
 				downloads: post.downloads || 0,
@@ -274,7 +269,7 @@ router.post("/:id/download", async (req, res) => {
 
 router.get("/:id/comments", async (req, res) => {
 	try {
-		const post = await BlogPost.findOne({ id: Number(req.params.id) });
+		const post = await BlogPost.findOne({ ...PUBLISHED, id: Number(req.params.id) });
 		if (post) {
 			res.json(post.comments);
 		} else {
@@ -287,9 +282,11 @@ router.get("/:id/comments", async (req, res) => {
 });
 
 router.get("/tags/:tag", async (req, res) => {
-	const { tag } = req.params;
+	res.set("Cache-Control", "no-store");
 	try {
-		const posts = await BlogPost.find({ tags: { $in: [tag] } });
+		const tagFilter = readTagFilter(req.params.tag);
+		if (!tagFilter) return res.status(400).json({ error: "Invalid tag" });
+		const posts = await BlogPost.find({ ...PUBLISHED, ...tagFilter }, PUBLIC_BLOG_FIELDS);
 		res.json(posts);
 	} catch (error) {
 		console.error("Error fetching posts by tag:", error);
@@ -298,8 +295,9 @@ router.get("/tags/:tag", async (req, res) => {
 });
 
 router.get("/tags", async (req, res) => {
+	res.set("Cache-Control", "no-store");
 	try {
-		const tags = await BlogPost.distinct("tags");
+		const tags = await BlogPost.distinct("tags", PUBLISHED);
 		res.json(tags);
 	} catch (error) {
 		console.error("Error fetching distinct tags:", error);
@@ -307,9 +305,10 @@ router.get("/tags", async (req, res) => {
 	}
 });
 
-router.get("/:id", async (req, res) => {
+router.get("/:id", authenticateOptional, async (req, res) => {
 	try {
-		const post = await BlogPost.findOne({ id: Number(req.params.id) });
+		const scope = blogReadScope(req, res);
+		const post = await BlogPost.findOne({ ...scope.filter, id: Number(req.params.id) }, scope.select);
 		if (!post) {
 			return res.status(404).json({ error: "Post not found" });
 		}
