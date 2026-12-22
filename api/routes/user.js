@@ -75,15 +75,36 @@ router.put("/:id/profile", ...requireSelfOrAdmin("id"), async (req, res) => {
 			return res.status(404).json({ error: "User not found" });
 		}
 
-		const updates = { ...req.body };
-		if (updates.password && !isBcryptHash(updates.password)) {
-			updates.password = await bcrypt.hash(String(updates.password), 10);
+		// Profile editing is not an identity/role or credential update endpoint.
+		const allowed = new Set(["first_name", "last_name", "avatar_url", "bio", "website", "twitter", "linkedin"]);
+		const role = req.auth.user.role;
+		// Preserve the existing Workspace password change and administrator account editor.
+		if (role === "author" || role === "admin") allowed.add("password");
+		if (role === "admin") for (const key of ["name", "username", "email", "role", "status"]) allowed.add(key);
+		const incoming = req.body;
+		if (!incoming || typeof incoming !== "object" || Array.isArray(incoming) ||
+			Object.entries(incoming).some(([key, value]) => !allowed.has(key) || typeof value !== "string")) {
+			return res.status(400).json({ error: "Invalid profile fields" });
 		}
-
+		const updates = Object.fromEntries(Object.entries(incoming));
+		if (Object.hasOwn(updates, "password")) {
+			if (updates.password.length < 8) return res.status(400).json({ error: "Password must contain at least eight characters" });
+			updates.password = await bcrypt.hash(updates.password, 10);
+		}
+		if (Object.hasOwn(updates, "role") && !["admin", "author", "user", "member"].includes(updates.role)) {
+			return res.status(400).json({ error: "Invalid role" });
+		}
+		if (Object.hasOwn(updates, "status") && !["active", "inactive"].includes(updates.status)) {
+			return res.status(400).json({ error: "Invalid status" });
+		}
+		if (Object.hasOwn(updates, "name")) {
+			const [first, ...rest] = updates.name.trim().split(/\s+/);
+			updates.first_name = first; updates.last_name = rest.join(" "); delete updates.name;
+		}
 		const updatedUser = await User.findOneAndUpdate(
 			query,
-			updates,
-			{ new: true }
+			{ $set: updates },
+			{ new: true, runValidators: true }
 		);
 
 		res.json(updatedUser);

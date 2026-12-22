@@ -8,6 +8,7 @@ const axios = require("axios");
 const { v2: cloudinary } = require("cloudinary");
 
 const router = express.Router();
+router.use((_req, res, next) => { res.set("Cache-Control", "no-store"); next(); });
 router.use(requireAiEnabled);
 
 const DEFAULT_AI_SETTINGS = {
@@ -25,8 +26,6 @@ const resolveProviderOrder = (preferredModel = "") =>
         : ["openai", "anthropic"];
 
 const normalizeAiSettings = (raw = {}) => ({
-    ...DEFAULT_AI_SETTINGS,
-    ...raw,
     openai_key: String(raw.openai_key || "").trim(),
     anthropic_key: String(raw.anthropic_key || "").trim(),
     preferred_model: String(raw.preferred_model || DEFAULT_AI_SETTINGS.preferred_model),
@@ -35,21 +34,39 @@ const normalizeAiSettings = (raw = {}) => ({
     enable_content_moderation: Boolean(raw.enable_content_moderation),
 });
 
+// Explicit DTO: never serialize raw settings or inherited credentials.
 const sanitizeForResponse = (settings) => ({
-    ...settings,
-    openai_key: settings.openai_key || "",
-    anthropic_key: settings.anthropic_key || "",
+    openai_key: "",
+    anthropic_key: "",
+    has_openai_key: Boolean(settings.openai_key),
+    has_anthropic_key: Boolean(settings.anthropic_key),
+    preferred_model: settings.preferred_model,
+    enable_writing_assistant: settings.enable_writing_assistant,
+    enable_bible_suggestions: settings.enable_bible_suggestions,
+    enable_content_moderation: settings.enable_content_moderation,
+    provider_order: resolveProviderOrder(settings.preferred_model),
 });
+
+const safeProviderFailure = (error) => {
+    // Inspect only to classify. Never reflect provider error strings, response bodies or headers.
+    const status = error?.response?.status;
+    const detail = String(error?.response?.data?.error?.message || error?.message || "").toLowerCase();
+    if (status === 429 || /quota|billing|rate.limit|too many requests/.test(detail)) return "AI provider quota or rate limit reached.";
+    if (status === 401 || status === 403) return "AI provider credentials or permissions could not be verified.";
+    if (/timeout|timed out/.test(detail) || status === 504) return "AI provider timed out. Try again.";
+    return "AI provider request failed. Try again.";
+};
 
 const getAdminAiSettings = async () => {
     const adminWithProviderKeys = await User.findOne({
         role: "admin",
+        status: { $ne: "inactive" },
         $or: [
             { "ai_settings.openai_key": { $exists: true, $nin: ["", null] } },
             { "ai_settings.anthropic_key": { $exists: true, $nin: ["", null] } },
         ],
     }).sort({ createdAt: 1, lastLogin: -1 });
-    const admin = adminWithProviderKeys || (await User.findOne({ role: "admin" }).sort({ createdAt: 1 }));
+    const admin = adminWithProviderKeys || (await User.findOne({ role: "admin", status: { $ne: "inactive" } }).sort({ createdAt: 1 }));
     return normalizeAiSettings(admin?.ai_settings || {});
 };
 
@@ -101,13 +118,14 @@ const withAISettings = async (req, res, next) => {
 router.get("/settings", authenticate, withAISettings, async (req, res) => {
     const settings = sanitizeForResponse(req.userAiSettings || DEFAULT_AI_SETTINGS);
     const effective = sanitizeForResponse(req.aiSettings || DEFAULT_AI_SETTINGS);
+    res.set("Cache-Control", "no-store");
     return res.json({
         success: true,
         settings,
         effective_settings: effective,
         status: {
-            has_openai_key: Boolean(effective.openai_key),
-            has_anthropic_key: Boolean(effective.anthropic_key),
+            has_openai_key: effective.has_openai_key,
+            has_anthropic_key: effective.has_anthropic_key,
             provider_order: effective.provider_order || resolveProviderOrder(effective.preferred_model),
         },
     });
@@ -115,7 +133,16 @@ router.get("/settings", authenticate, withAISettings, async (req, res) => {
 
 router.put("/settings", authenticate, withAISettings, async (req, res) => {
     try {
-        const incoming = req.body && typeof req.body === "object" ? req.body : {};
+        if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+            return res.status(400).json({ success: false, error: "Invalid AI settings fields" });
+        }
+        const incoming = req.body;
+        const permitted = new Set(Object.keys(DEFAULT_AI_SETTINGS));
+        if (Object.keys(incoming).some(key => !permitted.has(key)) ||
+            ["openai_key", "anthropic_key", "preferred_model"].some(key => Object.hasOwn(incoming, key) && typeof incoming[key] !== "string") ||
+            ["enable_writing_assistant", "enable_bible_suggestions", "enable_content_moderation"].some(key => Object.hasOwn(incoming, key) && typeof incoming[key] !== "boolean")) {
+            return res.status(400).json({ success: false, error: "Invalid AI settings fields" });
+        }
         const current = normalizeAiSettings(req.dbUser?.ai_settings || {});
         const nextSettings = normalizeAiSettings({
             ...current,
@@ -149,13 +176,14 @@ router.put("/settings", authenticate, withAISettings, async (req, res) => {
         user.ai_settings = nextSettings;
         await user.save();
 
+        res.set("Cache-Control", "no-store");
         return res.json({
             success: true,
             message: "AI settings updated",
             settings: sanitizeForResponse(nextSettings),
         });
     } catch (error) {
-        console.error("AI settings update error:", error);
+        console.error("AI settings update failed");
         return res.status(500).json({ success: false, error: "Failed to update AI settings" });
     }
 });
@@ -163,8 +191,11 @@ router.put("/settings", authenticate, withAISettings, async (req, res) => {
 router.post("/test-connection", authenticate, withAISettings, async (req, res) => {
     const provider = String(req.body?.provider || "").toLowerCase();
     const preferredModel = String(req.body?.model || req.aiSettings?.preferred_model || "gpt-4o-mini");
-    const openaiKey = String(req.body?.openai_key || req.body?.key || req.aiSettings?.openai_key || "").trim();
-    const anthropicKey = String(req.body?.anthropic_key || req.body?.key || req.aiSettings?.anthropic_key || "").trim();
+    // Non-admins may explicitly test only their own provider key (or supplied key).
+    // Do not spend against shared credentials just to test another user's settings.
+    const testSettings = req.auth?.user?.role === "admin" ? req.aiSettings : req.userAiSettings;
+    const openaiKey = String(req.body?.openai_key || req.body?.key || testSettings?.openai_key || "").trim();
+    const anthropicKey = String(req.body?.anthropic_key || req.body?.key || testSettings?.anthropic_key || "").trim();
 
     if (!["openai", "anthropic"].includes(provider)) {
         return res.status(400).json({ success: false, error: "Invalid provider" });
@@ -212,13 +243,7 @@ router.post("/test-connection", authenticate, withAISettings, async (req, res) =
             message: `${provider} connection is healthy`,
         });
     } catch (error) {
-        const detail =
-            error?.response?.data?.error?.message ||
-            error?.response?.data?.error ||
-            error?.response?.data?.message ||
-            error?.message ||
-            "Connection test failed";
-        return res.status(502).json({ success: false, provider, error: detail });
+        return res.status(502).json({ success: false, provider, error: safeProviderFailure(error) });
     }
 });
 
@@ -286,7 +311,7 @@ router.get("/analytics", authenticate, withAISettings, async (req, res) => {
             },
         });
     } catch (error) {
-        console.error("AI analytics error:", error);
+        console.error("AI analytics request failed");
         return res.status(500).json({ success: false, error: "Failed to load AI analytics" });
     }
 });
@@ -315,8 +340,8 @@ router.post("/writing-assistant", authenticate, withAISettings, async (req, res)
             preferred_model: req.aiSettings?.preferred_model || DEFAULT_AI_SETTINGS.preferred_model,
         });
     } catch (error) {
-        console.error("Writing Assistant Error:", error.response?.data || error.message);
-        res.status(500).json({ error: error.message || "AI service failed to generate a suggestion." });
+        console.error("Writing assistant failed");
+        res.status(500).json({ error: safeProviderFailure(error) });
     }
 });
 
@@ -414,7 +439,7 @@ router.post("/image-gen", authenticate, withAISettings, async (req, res) => {
                 cloudinaryUrl = uploadResult?.secure_url || null;
             }
         } catch (uploadErr) {
-            console.error("Cloudinary upload of AI image failed:", uploadErr?.message || uploadErr);
+            console.error("Cloudinary upload of AI image failed");
             if (genResult.url) {
                 return res.json({
                     image_url: genResult.url,
@@ -434,8 +459,8 @@ router.post("/image-gen", authenticate, withAISettings, async (req, res) => {
             is_temporary: !cloudinaryUrl,
         });
     } catch (error) {
-        console.error("Image Gen Error:", error.response?.data || error.message);
-        res.status(500).json({ error: error.message || "Failed to generate image." });
+        console.error("Image generation failed");
+        res.status(500).json({ error: safeProviderFailure(error) });
     }
 });
 
@@ -463,8 +488,8 @@ router.post("/bible-verse-suggestion", authenticate, withAISettings, async (req,
         // Return it as success (200) with a flag so client can show 'offline' note
         return res.json(suggestion);
     } catch (error) {
-        console.error("Bible Suggestion Route Error:", error.response?.data || error.message);
-        res.status(500).json({ error: error.message || "Failed to find a relevant verse." });
+        console.error("Bible suggestion failed");
+        res.status(500).json({ error: safeProviderFailure(error) });
     }
 });
 

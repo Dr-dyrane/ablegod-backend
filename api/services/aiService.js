@@ -310,7 +310,7 @@ class AIService {
                     const result = JSON.parse(response.data.choices[0].message.content);
                     if (isUsable(result)) return result;
                 } catch (error) {
-                    console.error("OpenAI Moderation error:", extractProviderErrorMessage(error));
+                    console.error("OpenAI Moderation error:", "Provider request failed");
                     if (!anthropic_key) return unavailable();
                 }
             }
@@ -346,7 +346,7 @@ class AIService {
                         return unavailable();
                     }
                 } catch (error) {
-                    console.error("Anthropic Moderation error:", extractProviderErrorMessage(error));
+                    console.error("Anthropic Moderation error:", "Provider request failed");
                 }
             }
         }
@@ -417,9 +417,9 @@ class AIService {
                     const isNet = isNetworkError(error);
                     console.error(
                         `OpenAI Writing ${isQuota ? "[QUOTA]" : isNet ? "[NETWORK]" : "[ERROR]"}:`,
-                        extractProviderErrorMessage(error)
+                        "Provider request failed"
                     );
-                    if (!anthropic_key) throw new Error(extractProviderErrorMessage(error));
+                    if (!anthropic_key) throw new Error(isQuotaOrBillingError(error) ? "AI provider quota or rate limit reached." : "AI provider request failed.");
                     // continue to anthropic
                 }
             }
@@ -457,15 +457,14 @@ class AIService {
                     return { suggestion: response.data.content[0].text };
                 } catch (error) {
                     lastError = error;
-                    console.error("Anthropic Writing error:", extractProviderErrorMessage(error));
-                    if (!openai_key) throw new Error(extractProviderErrorMessage(error));
+                    console.error("Anthropic Writing error:", "Provider request failed");
+                    if (!openai_key) throw new Error(isQuotaOrBillingError(error) ? "AI provider quota or rate limit reached." : "AI provider request failed.");
                 }
             }
         }
 
         throw new Error(
-            extractProviderErrorMessage(lastError) ||
-            "All AI writing providers failed"
+            isQuotaOrBillingError(lastError) ? "AI provider quota or rate limit reached." : "All AI writing providers failed"
         );
     }
 
@@ -505,7 +504,7 @@ class AIService {
             } catch (error) {
                 dalleError = error;
                 const label = isQuotaOrBillingError(error) ? "[QUOTA]" : isNetworkError(error) ? "[TIMEOUT]" : "[ERROR]";
-                console.warn(`DALL-E 3 fallback triggered ${label}:`, extractProviderErrorMessage(error));
+                console.warn(`DALL-E 3 fallback triggered ${label}:`, "Provider request failed");
             }
         }
 
@@ -526,7 +525,7 @@ class AIService {
                 _is_backup: true
             };
         } catch (pollinationsError) {
-            console.error("Critical: All image providers failed.", extractProviderErrorMessage(pollinationsError));
+            console.error("Critical: All image providers failed.", "Provider request failed");
 
             // Build the most helpful diagnostic message
             let errMsg = "All image generation services are currently unavailable.";
@@ -536,7 +535,7 @@ class AIService {
                 errMsg = "No OpenAI key provided, and community backup failed.";
             }
 
-            throw new Error(`${errMsg} Details: ${extractProviderErrorMessage(pollinationsError)}`);
+            throw new Error(errMsg);
         }
     }
 
@@ -607,7 +606,7 @@ class AIService {
                 } catch (error) {
                     lastError = error;
                     const label = isQuotaOrBillingError(error) ? "[QUOTA]" : isNetworkError(error) ? "[TIMEOUT]" : "[ERROR]";
-                    console.error(`OpenAI Bible Verse ${label}:`, extractProviderErrorMessage(error));
+                    console.error(`OpenAI Bible Verse ${label}:`, "Provider request failed");
                     if (!anthropic_key) {
                         // No fallback provider → use static verse
                         console.warn("No Anthropic key — returning static verse fallback.");
@@ -656,7 +655,7 @@ class AIService {
                 } catch (error) {
                     lastError = error;
                     const label = isQuotaOrBillingError(error) ? "[QUOTA]" : isNetworkError(error) ? "[TIMEOUT]" : "[ERROR]";
-                    console.error(`Anthropic Bible Verse ${label}:`, extractProviderErrorMessage(error));
+                    console.error(`Anthropic Bible Verse ${label}:`, "Provider request failed");
                 }
             }
         }

@@ -49,6 +49,19 @@ const userSchema = new mongoose.Schema({
 	},
 });
 
+// Generic user APIs serialize Mongoose documents. Don't expose authentication or
+// provider secrets on any such response; internal model properties are unchanged.
+userSchema.set("toJSON", {
+    transform(_doc, ret) {
+        delete ret.password;
+        delete ret.password_reset_token_hash;
+        delete ret.password_reset_token_expires_at;
+        delete ret.password_reset_requested_at;
+        delete ret.ai_settings;
+        return ret;
+    }
+});
+
 userSchema.index({ id: 1 });
 userSchema.index({ username: 1 });
 userSchema.index({ email: 1 });
