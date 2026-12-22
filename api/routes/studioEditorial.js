@@ -20,8 +20,8 @@ async function readDraft(documentId, { actor, signal }) {
     if (!/^[1-9]\d{0,15}$/.test(documentId) || !Number.isSafeInteger(Number(documentId)) || signal?.aborted) return null;
     const filter = { id: Number(documentId), status: "draft" };
     if (actor.role !== "admin") filter.studioOwnerId = String(actor.id);
-    const draft = await BlogPost.findOne(filter).select("id status +studioOwnerId +studioDocument").maxTimeMS(3000).lean();
-    return draft ? { ownerId: draft.studioOwnerId, status: draft.status, document: draft.studioDocument } : null;
+    const draft = await BlogPost.findOne(filter).select("id status title category +studioOwnerId +studioDocument").maxTimeMS(3000).lean();
+    return draft ? { ownerId: draft.studioOwnerId, status: draft.status, title: draft.title, category: draft.category, document: draft.studioDocument } : null;
 }
 
 function service() {
