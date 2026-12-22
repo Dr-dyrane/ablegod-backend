@@ -20,7 +20,15 @@ test("real loopback Mongo: atomic conversation claim, shared global budget, scop
  const id=keyFor(author,"workspace",conversationId);
  assert.equal((await store.read({id,owner:author.id,area:"workspace"})).length,4);
  assert.deepEqual(await store.read({id,owner:member.id,area:"workspace"}),[]);
- assert.equal(await store.remove({id,owner:member.id,area:"workspace"}),false);
+ assert.equal(await store.remove({id,owner:member.id,area:"workspace"}),true);
+ assert.equal((await store.read({id,owner:author.id,area:"workspace"})).length,4);
+ const fresh=keyFor(author,"workspace",randomUUID());
+ assert.equal(await store.remove({id:fresh,owner:author.id,area:"workspace"}),true);
+ await collection.updateOne({_id:id},{$set:{lock:{requestId:randomUUID(),until:new Date(Date.now()+60000)}}});
+ assert.equal(await store.remove({id,owner:author.id,area:"workspace"}),false);
+ assert.equal((await store.read({id,owner:author.id,area:"workspace"})).length,4);
+ await collection.updateOne({_id:id},{$set:{"lock.until":new Date(Date.now()-1000)}});
+ assert.equal(await store.remove({id,owner:author.id,area:"workspace"}),true);
  assert.equal(await store.remove({id,owner:author.id,area:"workspace"}),true);
  assert.equal((await ledger.findOne({_id:"studio-anthropic-pilot-v1"})).used,3);
  }finally{await conn.dropDatabase();await conn.close();}

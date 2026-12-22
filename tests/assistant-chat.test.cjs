@@ -29,7 +29,7 @@ test("HTTP route: feature gate, real JWT role, explicit consent, Mongo owner sco
  updateOne:async(q,v,opt)=>{if(opt?.upsert){if(!rows.has(q._id))rows.set(q._id,{_id:q._id,owner:q.owner,area:q.area,...v.$setOnInsert});return {modifiedCount:0}}const row=rows.get(q._id);if(!row||row.owner!==q.owner||row.area!==q.area||row.lock?.requestId!==q["lock.requestId"])return {modifiedCount:0};if(v.$push)row.turns.push(...v.$push.turns.$each);delete row.lock;return {modifiedCount:1}},
  findOneAndUpdate:async(q,v)=>{const row=rows.get(q._id);if(!row||row.owner!==q.owner||row.area!==q.area||row.lock||row.seen.includes(q.seen.$ne))return null;row.lock=v.$set.lock;row.seen.push(...v.$push.seen.$each);return row},
  findOne:async q=>{const row=rows.get(q._id);return row?.owner===q.owner&&row.area===q.area?row:null},
- deleteOne:async q=>{const row=rows.get(q._id);if(row?.owner===q.owner&&row.area===q.area&&!row.lock){rows.delete(q._id);return {deletedCount:1}}return {deletedCount:0}}
+ deleteOne:async q=>{const row=rows.get(q._id);if(row?.owner===q.owner&&row.area===q.area&&(!row.lock||row.lock.until<=q.$or[1]["lock.until"].$lte)){rows.delete(q._id);return {deletedCount:1}}return {deletedCount:0}}
  };
  axios.post=async(_url,payload)=>{calls++;assert.equal(payload.messages.at(-1).role,"user");return {data:{stop_reason:"end_turn",content:[{type:"text",text:'{"text":"Private synthetic reply"}'}]}}};
  const app=express();app.use(express.json());app.use("/ai/assistant",require("../api/routes/assistantChat"));
@@ -42,9 +42,20 @@ test("HTTP route: feature gate, real JWT role, explicit consent, Mongo owner sco
  await post(a,"member").expect(200);await post(a,"member").expect(409);
  const path="/stream/"+a.conversationId;
  assert.equal((await get(path,"member").expect(200)).body.turns.length,2);assert.deepEqual((await get(path,"author").expect(200)).body.turns,[]);
- await request(app).delete("/ai/assistant"+path).set("Authorization",bearer("author")).expect(409);
+ // Resetting a fresh scoped chat succeeds without deleting another owner's turns.
+ await request(app).delete("/ai/assistant"+path).set("Authorization",bearer("author")).expect(200);
+ assert.equal((await get(path,"member").expect(200)).body.turns.length,2);
+ const absentPath="/stream/"+randomUUID();
+ await request(app).delete("/ai/assistant"+absentPath).set("Authorization",bearer("member")).expect(200);
+ const row=rows.get(keyFor(users[1],"stream",a.conversationId));
+ row.lock={requestId:randomUUID(),until:new Date(Date.now()+60000)};
+ const busy=await request(app).delete("/ai/assistant"+path).set("Authorization",bearer("member")).expect(409);
+ assert.match(busy.body.message,/reply is still running/);
+ assert.equal((await get(path,"member").expect(200)).body.turns.length,2);
+ row.lock.until=new Date(Date.now()-1000);
  await request(app).delete("/ai/assistant"+path).set("Authorization",bearer("member")).expect(200);
  assert.deepEqual((await get(path,"member").expect(200)).body.turns,[]);
+ await request(app).delete("/ai/assistant"+path).set("Authorization",bearer("member")).expect(200);
  process.env.ABLEGOD_ASSISTANT_CHAT_ENABLED="false";await get("/capabilities","author").expect(404);assert.equal(calls,1);assert.equal(used,1);
 });
 test("page context is bounded to the authorized area; no arbitrary path or metadata enters the model",async()=>{

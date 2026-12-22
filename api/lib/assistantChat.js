@@ -136,7 +136,15 @@ function mongoConversationStore(collection){
       await collection.updateOne({_id:id,owner,area,"lock.requestId":requestId},{$unset:{lock:""},$set:{updatedAt:new Date()}},opts);
     },
     async read({id,owner,area}){const doc=await collection.findOne({_id:id,owner,area},{projection:{turns:1},maxTimeMS:3000});return cleanHistory(doc?.turns);},
-    async remove({id,owner,area}){return (await collection.deleteOne({_id:id,owner,area,lock:{$exists:false}},opts)).deletedCount===1;}
+    async remove({id,owner,area}){
+      const scope={_id:id,owner,area},now=new Date();
+      // Deletion is idempotent for a never-saved/already-deleted chat. A live
+      // generation owns its lock and must finish before the chat is deleted.
+      const result=await collection.deleteOne({...scope,$or:[{lock:{$exists:false}},{"lock.until":{$lte:now}}]},opts);
+      if(result.deletedCount===1)return true;
+      const owned=await collection.findOne(scope,{projection:{_id:1},maxTimeMS:3000});
+      return !owned;
+    }
   };
 }
 

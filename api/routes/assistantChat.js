@@ -35,7 +35,7 @@ router.get("/:area/:conversationId",async(req,res)=>{
 router.delete("/:area/:conversationId",async(req,res)=>{
   const {area,conversationId}=req.params,actor=req.auth.user;
   if(!allowed(actor,area)||!UUID.test(conversationId))return res.status(404).json({success:false,message:"Not found"});
-  try{const deleted=await store().remove({id:keyFor(actor,area,conversationId),owner:String(actor.id),area});res.status(deleted?200:409).json({success:deleted,message:deleted?"Conversation deleted.":"Conversation is responding or no longer available."});}
+  try{const deleted=await store().remove({id:keyFor(actor,area,conversationId),owner:String(actor.id),area});res.status(deleted?200:409).json({success:deleted,message:deleted?"Conversation cleared.":"A reply is still running. Wait a moment before starting fresh."});}
   catch{res.status(503).json({success:false,message:"Conversation unavailable."});}
 });
 module.exports=router;
