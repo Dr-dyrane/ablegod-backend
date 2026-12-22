@@ -10,7 +10,7 @@ function imageKind(bytes){if(!Buffer.isBuffer(bytes)||bytes.length<12||bytes.len
 function bounded(fn,outer,timeout){const controller=new AbortController();return new Promise((resolve,reject)=>{let settled=false;const done=(error,value)=>{if(settled)return;settled=true;clearTimeout(timer);outer?.removeEventListener('abort',cancel);if(error)reject(error);else resolve(value);};const stop=code=>{controller.abort();done(Object.assign(Error(code),{code}));};const cancel=()=>stop('CANCELLED');const timer=setTimeout(()=>stop('TIMEOUT'),timeout);outer?.addEventListener('abort',cancel,{once:true});if(outer?.aborted)return cancel();Promise.resolve().then(()=>controller.signal.aborted?undefined:fn(controller.signal)).then(value=>done(null,value),error=>done(error));});}
 function makeStudioImageCandidate({enabled=false,approvedLimit=0,readDraft,reserve,generate,storePermanent,assetOrigin}={}){
  const ready=enabled===true&&Number.isSafeInteger(approvedLimit)&&approvedLimit>0&&approvedLimit<=COUNT_MAX&&[readDraft,reserve,generate,storePermanent].every(f=>typeof f==='function')&&typeof assetOrigin==='string'&&assetOrigin.startsWith('https://');
- function capabilities(){return {schemaVersion:1,state:ready?'available':'unavailable',requiresConfirmation:true};}
+ function capabilities(){return {schemaVersion:1,state:ready?'available':'unavailable',requiresConfirmation:true,credentialVerification:'unverified',quota:'unknown'};}
  async function propose(raw,actor,signal){
   if(!actor||!['author','admin'].includes(actor.role)||!String(actor.id??''))return reply(403,'STUDIO_ROLE_REQUIRED','Author or admin access is required.');
   if(!ready)return unavailable();
@@ -27,9 +27,9 @@ function makeStudioImageCandidate({enabled=false,approvedLimit=0,readDraft,reser
    const current=await read();if(!eligible(current)||current.document.revision!==revision)return stale();
    const asset=await bounded(s=>storePermanent({bytes:generated.bytes,contentType,requestId,documentId,revision,actorId:String(actor.id),signal:s}),signal,6500);
    let url;try{url=new URL(String(asset?.url??''));}catch{return reply(502,'STUDIO_IMAGE_STORE','The generated image could not be saved.');}
-   if(url.protocol!=='https:'||url.origin!==assetOrigin||url.username||url.password||url.search||url.hash)return reply(502,'STUDIO_IMAGE_STORE','The generated image could not be saved.');
+   if(url.protocol!=='https:'||url.origin!==assetOrigin||url.username||url.password||url.search||url.hash||!url.pathname.includes('/image/authenticated/s--'))return reply(502,'STUDIO_IMAGE_STORE','The generated image could not be saved.');
    return {status:200,body:{success:true,candidate:{schemaVersion:1,requestId,documentId,revision,url:url.href}}};
-  }catch(error){if(signal?.aborted||error?.code==='CANCELLED')return cancelled();if(error?.code==='TIMEOUT')return reply(504,'STUDIO_IMAGE_TIMEOUT','Image generation or storage took too long. The draft is unchanged.');return reply(502,'STUDIO_IMAGE_FAILED','Unable to prepare an image. The draft is unchanged.');}
+  }catch(error){if(signal?.aborted||error?.code==='CANCELLED')return cancelled();if(error?.code==='TIMEOUT')return reply(504,'STUDIO_IMAGE_TIMEOUT','Image generation or storage took too long. The draft is unchanged.');if(error?.response?.status===401||error?.response?.status===403)return reply(503,'STUDIO_IMAGE_AUTH','Image provider access is not verified. The draft is unchanged.');if(error?.response?.status===402||error?.response?.status===429)return reply(429,'STUDIO_IMAGE_PROVIDER_LIMIT','Image provider rate or credit limit reached. The draft is unchanged.');return reply(502,'STUDIO_IMAGE_FAILED','Unable to prepare an image. The draft is unchanged.');}
  }
  return {capabilities,propose};
 }
