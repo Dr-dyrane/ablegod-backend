@@ -47,3 +47,28 @@ test("HTTP route: feature gate, real JWT role, explicit consent, Mongo owner sco
  assert.deepEqual((await get(path,"member").expect(200)).body.turns,[]);
  process.env.ABLEGOD_ASSISTANT_CHAT_ENABLED="false";await get("/capabilities","author").expect(404);assert.equal(calls,1);assert.equal(used,1);
 });
+test("page context is bounded to the authorized area; no arbitrary path or metadata enters the model",async()=>{
+ const f=fixture({max:2});
+ for(const page of ["workspace-editor","/user/messages/secret","stream-thread:private-id","constructor",{},null]){
+   assert.equal((await f.service.turn(input("stream","chat",{page}),member)).status,400);
+ }
+ assert.equal(f.spends(),0);
+ assert.equal((await f.service.turn(input("stream","chat",{page:"stream-feed"}),member)).status,200);
+ assert.equal(f.service.capabilities(member).pageContextVersion,1);
+ assert.equal((await f.service.turn(input("stream"),member)).status,200);
+ assert.equal(f.spends(),2);
+});
+test("assistant receives actual app context and concise instructions, not unseen private data",async()=>{
+ let captured;
+ const generate=makeAnthropicAssistant(async(_url,payload)=>{captured=payload;return {data:{stop_reason:"end_turn",content:[{type:"text",text:'{"text":"A thought"}'}]}}},"fixture");
+ await generate({area:"stream",page:"stream-thread",purpose:"chat",history:[],message:"Selected original reflection: Faith and patience."});
+ assert.match(captured.system,/Chistan Writes Stream/);
+ assert.match(captured.system,/Current screen \(category only\): Stream thread/);
+ assert.match(captured.system,/Ask in the thread header/);
+ assert.match(captured.system,/few short sentences/);
+ assert.match(captured.system,/never imply access to private messages or unseen replies/);
+ assert.equal(captured.messages.at(-1).content,"Selected original reflection: Faith and patience.");
+ assert.equal(captured.tools,undefined);
+ await generate({area:"stream",page:"stream-messages",purpose:"chat",history:[],message:"Where am I?"});
+ assert.match(captured.system,/Private conversations are never read automatically/);
+});
