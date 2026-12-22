@@ -58,3 +58,38 @@ test('real SDK original authenticated URL is query-free and returns verified met
  assert.match(asset.url,/\/image\/authenticated\/s--[^/]+--\/v123\//);
  const s=make();assert.equal(typeof s.issue({...identity,...asset}),'string');
 });
+
+test('saved private cover reopens at the latest revision, using only an exact recorded cover URL',async()=>{
+ let record;
+ const original='https://res.cloudinary.com/fixture/image/authenticated/s--original--/v123/'+identity.publicId+'.jpg';
+ const transformed='https://res.cloudinary.com/fixture/image/authenticated/s--crop--/a_90/v123/'+identity.publicId+'.jpg';
+ const latest={...draft,image:transformed,document:{...draft.document,revision:3}};
+ const s=make({readDraft:async()=>latest,findSavedAsset:async({documentId,url})=>documentId==='101'&&url===transformed?record:null});
+ record={...identity,originalUrl:original,variants:[{url:original,aspect:'Original',turns:0},{url:transformed,aspect:'1:1',turns:1}]};
+ const result=await s.reopen({documentId:'101',revision:3},owner);
+ assert.equal(result.status,200);
+ assert.equal(result.body.candidate.url,original);
+ assert.equal(result.body.candidate.savedUrl,transformed);
+ assert.equal(result.body.candidate.aspect,'1:1');
+ assert.equal(result.body.candidate.turns,1);
+ assert.equal((await s.transform({cropToken:result.body.candidate.cropToken,documentId:'101',revision:3,aspect:'Original',turns:0},owner)).status,200);
+ assert.equal((await s.reopen({documentId:'101',revision:2},owner)).status,409);
+ assert.equal((await s.reopen({documentId:'101',revision:3,url:original},owner)).status,400);
+ assert.equal((await s.reopen({documentId:'101',revision:3},{...owner,id:'other'})).status,404);
+ record={...record,documentId:'102'};
+ assert.equal((await s.reopen({documentId:'101',revision:3},owner)).status,404);
+});
+
+test('recorded transformations are bounded and fail closed when durable registration fails',async()=>{
+ let recorded;
+ const s=make({recordVariant:async(value)=>{recorded=value;return true}});
+ const result=await s.transform(payload(s),owner);
+ assert.equal(result.status,200);
+ assert.equal(recorded.documentId,'101');
+ assert.equal(recorded.publicId,identity.publicId);
+ assert.equal(recorded.variant.url,result.body.candidate.url);
+ assert.equal(recorded.variant.aspect,'1:1');
+ assert.equal(recorded.variant.turns,1);
+ const failed=make({recordVariant:async()=>false});
+ assert.equal((await failed.transform(payload(failed),owner)).status,502);
+});

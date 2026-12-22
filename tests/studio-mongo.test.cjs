@@ -61,3 +61,35 @@ test("real Mongo: author-only writing preferences persist independently and neve
  await write("put",path,{...alice,ownerId:other},actor).expect(400);
  await request(app).get(path).set("Authorization",token("member")).expect(403);
 });
+test("real Mongo: generated cover record survives save, fresh crop proof, and private retention",async()=>{
+ const axios=require("axios"),{v2:cloudinary}=require("cloudinary"),prevPost=axios.post,prevUpload=cloudinary.uploader.upload_stream;
+ const id="4000000000000124",endpoint="/api/ai/studio/image-candidates",draftPath="/api/posts/"+id+"/studio";
+ let generated=0,uploaded=0;
+ const flags={AUTHOR_STUDIO_OPENAI_API_KEY:"fixture-image-key",ABLEGOD_STUDIO_IMAGE_ENABLED:"true",ABLEGOD_STUDIO_IMAGE_REQUEST_LIMIT:"1",CLOUDINARY_CLOUD_NAME:"fixture",CLOUDINARY_API_KEY:"fixture-api-key",CLOUDINARY_API_SECRET:"fixture-api-secret"};
+ const originalEnv=Object.fromEntries(Object.keys(flags).map(k=>[k,process.env[k]]));
+ Object.assign(process.env,flags);
+ try{
+  axios.post=async()=>{generated++;return {data:{data:[{b64_json:Buffer.from([255,216,255,0,0,0,0,0,0,0,255,217]).toString("base64")}]}}};
+  cloudinary.uploader.upload_stream=(opt,cb)=>({on(){},end(){uploaded++;cb(null,{public_id:opt.public_id,type:"authenticated",resource_type:"image",format:"jpg",version:123,width:1536,height:1024})}});
+  const initial={...doc(0,"Fixture cover."),documentId:id};
+  await write("post","/api/posts/studio",{document:initial,requestId:"fixture-private-cover-record",metadata:{title:"Cover record fixture",category:"faith"}}).expect(201);
+  const original=(await write("post",endpoint,{requestId:"fixture-private-img",documentId:id,revision:1,confirmSpend:true}).expect(200)).body.candidate;
+  const cropped=(await write("post",endpoint+"/transform",{cropToken:original.cropToken,documentId:id,revision:1,aspect:"4:5",turns:1}).expect(200)).body.candidate;
+  await write("put",draftPath,{document:{...initial,revision:1},metadata:{image:cropped.url,featuredImageMeta:{alt:"Fixture image",caption:"Fixture caption",decorative:false}}}).expect(200);
+  process.env.ABLEGOD_STUDIO_IMAGE_ENABLED="false";
+  const fresh=(await write("post",endpoint+"/reopen",{documentId:id,revision:2}).expect(200)).body.candidate;
+  assert.equal(fresh.url,original.url);assert.equal(fresh.savedUrl,cropped.url);assert.equal(fresh.aspect,"4:5");assert.equal(fresh.turns,1);
+  await write("post",endpoint+"/reopen",{documentId:id,revision:2},other).expect(404);
+  const reset=(await write("post",endpoint+"/transform",{cropToken:fresh.cropToken,documentId:id,revision:2,aspect:"Original",turns:0}).expect(200)).body.candidate;
+  assert.equal(reset.url,original.url);assert.equal(generated,1);assert.equal(uploaded,1);
+  const records=mongoose.connection.collection("studio_private_assets");
+  assert.equal(await records.countDocuments({documentId:id}),1);
+  const before=await records.findOne({documentId:id});assert.equal(before.variants.length,2);
+  // Replacing the current cover does not delete prior private artwork; this
+  // preserves older exports, device drafts, and references for explicit review.
+  await write("put",draftPath,{document:{...initial,revision:2},metadata:{image:"https://example.invalid/replacement.jpg"}}).expect(200);
+  await write("post",endpoint+"/reopen",{documentId:id,revision:3}).expect(404);
+  assert.equal(await records.countDocuments({documentId:id}),1);
+  assert.equal(generated,1);assert.equal(uploaded,1);
+ }finally{axios.post=prevPost;cloudinary.uploader.upload_stream=prevUpload;for(const [k,v] of Object.entries(originalEnv)){if(v===undefined)delete process.env[k];else process.env[k]=v}}
+});

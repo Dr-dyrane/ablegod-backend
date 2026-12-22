@@ -92,7 +92,7 @@ test("image candidate and private crop routes bind actor, exact saved revision a
  const {v2:cloudinary}=require("cloudinary");
  const JPEG=Buffer.from([255,216,255,0,0,0,0,0,0,0,255,217]);
  const previousCollection=BlogPost.db.collection,previousPost=require("axios").post,previousUpload=cloudinary.uploader.upload_stream;
- let providerCalls=0,uploadCalls=0,used=0;
+ let providerCalls=0,uploadCalls=0,used=0; let assetRecord;
  try{
   const endpoint="/api/ai/studio/image-candidates";
   const body={requestId:"fixture-image-0001",documentId:"123",revision:5,confirmSpend:true};
@@ -100,7 +100,11 @@ test("image candidate and private crop routes bind actor, exact saved revision a
   Object.assign(process.env,{AUTHOR_STUDIO_OPENAI_API_KEY:"fixture-image-key",ABLEGOD_STUDIO_IMAGE_ENABLED:"true",ABLEGOD_STUDIO_IMAGE_REQUEST_LIMIT:"1",CLOUDINARY_CLOUD_NAME:"fixture",CLOUDINARY_API_KEY:"fake-key",CLOUDINARY_API_SECRET:"fake-secret"});
   // The fake authorized draft deliberately has a real title only in this test.
   record.title="A studio announcement";
-  BlogPost.db.collection=name=>name==="studio_image_budget"?{async updateOne(q,v,opt){if(opt.upsert)return {modifiedCount:0};if(used>=1)return {modifiedCount:0};used++;return {modifiedCount:1};}}:previousCollection(name);
+  BlogPost.db.collection=name=>name==="studio_private_assets"?{
+    async insertOne(value){assetRecord=value;return {acknowledged:true}},
+    async findOne(q){return assetRecord?.documentId===q.documentId&&assetRecord.variants.some(v=>v.url===q["variants.url"])?assetRecord:null},
+    async updateOne(q,v){if(assetRecord?._id!==q._id||assetRecord.documentId!==q.documentId||assetRecord.requestId!==q.requestId)return {matchedCount:0};assetRecord.variants.push(v.$addToSet.variants);return {matchedCount:1}}
+  }:name==="studio_image_budget"?{async updateOne(q,v,opt){if(opt.upsert)return {modifiedCount:0};if(used>=1)return {modifiedCount:0};used++;return {modifiedCount:1};}}:previousCollection(name);
   require("axios").post=async(url,body,config)=>{providerCalls++;assert.equal(url,"https://api.openai.com/v1/images/generations");assert.equal(body.n,1);assert.equal(config.maxRedirects,0);return {data:{data:[{b64_json:JPEG.toString("base64")}]}};};
   cloudinary.uploader.upload_stream=(opt,cb)=>({on(){},end(){uploadCalls++;assert.equal(opt.type,"authenticated");cb(null,{public_id:opt.public_id,type:"authenticated",resource_type:"image",format:"jpg",version:123,width:1536,height:1024});}});
   await request(app).post(endpoint).set("Authorization",token("author-B")).send(body).expect(404);
@@ -113,8 +117,17 @@ test("image candidate and private crop routes bind actor, exact saved revision a
   const variant=await request(app).post(endpoint+"/transform").set("Authorization",token("author-A")).send(crop).expect(200);
   assert.match(variant.body.candidate.url,/\/a_90\/c_crop,g_center,h_1024,w_1024\//);
   assert.equal(providerCalls,1);assert.equal(uploadCalls,1);assert.equal(record.studioDocument.revision,5);
+  record.image=variant.body.candidate.url;
+  record.studioDocument.revision=6;
+  process.env.ABLEGOD_STUDIO_IMAGE_ENABLED="false";
+  await request(app).post(endpoint+"/reopen").set("Authorization",token("author-B")).send({documentId:"123",revision:6}).expect(404);
+  await request(app).post(endpoint+"/reopen").set("Authorization",token("author-A")).send({documentId:"123",revision:5}).expect(409);
+  const reopened=(await request(app).post(endpoint+"/reopen").set("Authorization",token("author-A")).send({documentId:"123",revision:6}).expect(200)).body.candidate;
+  assert.equal(reopened.savedUrl,record.image);assert.equal(reopened.url,c.url);assert.equal(reopened.turns,1);assert.equal(reopened.aspect,"1:1");
+  const reset=(await request(app).post(endpoint+"/transform").set("Authorization",token("author-A")).send({cropToken:reopened.cropToken,documentId:"123",revision:6,aspect:"Original",turns:0}).expect(200)).body.candidate;
+  assert.equal(reset.url,c.url);assert.equal(providerCalls,1);assert.equal(uploadCalls,1);
  }finally{
-  BlogPost.db.collection=previousCollection;require("axios").post=previousPost;cloudinary.uploader.upload_stream=previousUpload;delete record.title;
+  BlogPost.db.collection=previousCollection;require("axios").post=previousPost;cloudinary.uploader.upload_stream=previousUpload;delete record.title;delete record.image;record.studioDocument.revision=5;
   for(const k of ["AUTHOR_STUDIO_OPENAI_API_KEY","ABLEGOD_STUDIO_IMAGE_ENABLED","ABLEGOD_STUDIO_IMAGE_REQUEST_LIMIT","CLOUDINARY_CLOUD_NAME","CLOUDINARY_API_KEY","CLOUDINARY_API_SECRET"])delete process.env[k];
  }
 });

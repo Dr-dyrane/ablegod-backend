@@ -24,8 +24,8 @@ async function readDraft(documentId, { actor, signal }) {
     if (!/^[1-9]\d{0,15}$/.test(documentId) || !Number.isSafeInteger(Number(documentId)) || signal?.aborted) return null;
     const filter = { id: Number(documentId), status: "draft" };
     if (actor.role !== "admin") filter.studioOwnerId = String(actor.id);
-    const draft = await BlogPost.findOne(filter).select("id status title category +studioOwnerId +studioDocument").maxTimeMS(3000).lean();
-    return draft ? { ownerId: draft.studioOwnerId, status: draft.status, title: draft.title, category: draft.category, document: draft.studioDocument } : null;
+    const draft = await BlogPost.findOne(filter).select("id status title category image +studioOwnerId +studioDocument").maxTimeMS(3000).lean();
+    return draft ? { ownerId: draft.studioOwnerId, status: draft.status, title: draft.title, category: draft.category, image: draft.image, document: draft.studioDocument } : null;
 }
 
 function guidelinesService(){return makeStudioGuidelines(BlogPost.db.collection("studio_editorial_guidelines"));}
@@ -46,24 +46,49 @@ function service(stream=false) {
 // The Studio-specific credential can never power the old public AI route.
 // Configured does not mean funded or verified. No billable calls unless the
 // separately approved flag and small global request cap are both present.
+// Keep private generated assets and their bounded signed variants indexed by
+// the issuing draft. No TTL or automatic deletion: published posts, retained
+// revisions, and device recovery may still reference the asset.
+function privateAssetRegistry(){
+    const collection=BlogPost.db.collection("studio_private_assets");
+    const options={maxTimeMS:2900,writeConcern:{w:"majority"}};
+    return {
+      recordCandidate:async({signal,...record})=>{
+        if(signal?.aborted)return false;
+        const result=await collection.insertOne({_id:record.publicId,...record,createdAt:new Date(),variants:[{url:record.originalUrl,aspect:"Original",turns:0}]},options);
+        return result.acknowledged===true;
+      },
+      findSavedAsset:async({documentId,url,signal})=>signal?.aborted?null:collection.findOne({documentId,"variants.url":url},{maxTimeMS:2900}),
+      recordVariant:async({documentId,requestId,publicId,variant,signal})=>{
+        if(signal?.aborted)return false;
+        const result=await collection.updateOne({_id:publicId,documentId,requestId},{$addToSet:{variants:variant}},options);
+        return result.matchedCount===1;
+      },
+    };
+}
+function privateCropService(){
+    const cloudName=process.env.CLOUDINARY_CLOUD_NAME?.trim(),apiKey=process.env.CLOUDINARY_API_KEY?.trim(),apiSecret=process.env.CLOUDINARY_API_SECRET?.trim();
+    if(!cloudName||!apiKey||!apiSecret)return null;
+    try{
+      const registry=privateAssetRegistry();
+      cloudinary.config({cloud_name:cloudName,api_key:apiKey,api_secret:apiSecret,secure:true});
+      const crop=makeStudioPrivateImageTransform({secret:apiSecret,cloudName,cloudinary,readDraft,...registry});
+      return {...crop,recordCandidate:registry.recordCandidate,storePermanent:makeStudioCloudinaryPrivateStore(cloudinary,{cloudName,apiKey,apiSecret})};
+    }catch{return null;}
+}
 function imageService(){
     const key=process.env.AUTHOR_STUDIO_OPENAI_API_KEY?.trim();
     const rawLimit=process.env.ABLEGOD_STUDIO_IMAGE_REQUEST_LIMIT||"";
     const limit=/^[1-9]$|^10$/.test(rawLimit)?Number(rawLimit):0;
-    const cloudName=process.env.CLOUDINARY_CLOUD_NAME?.trim();
-    const apiKey=process.env.CLOUDINARY_API_KEY?.trim();
-    const apiSecret=process.env.CLOUDINARY_API_SECRET?.trim();
-    if(!isAiEnabled()||process.env.ABLEGOD_STUDIO_IMAGE_ENABLED!=="true"||!key||!limit||!cloudName||!apiKey||!apiSecret)return makeStudioImageCandidate();
+    if(!isAiEnabled()||process.env.ABLEGOD_STUDIO_IMAGE_ENABLED!=="true"||!key||!limit)return makeStudioImageCandidate();
     try{
-      // SDK signing is local; never mutate or publish a candidate asset.
-      const crop=makeStudioPrivateImageTransform({secret:apiSecret,cloudName,cloudinary,readDraft});
-      const image=makeStudioImageCandidate({enabled:true,approvedLimit:limit,readDraft,
+      const crop=privateCropService();if(!crop)return makeStudioImageCandidate();
+      return makeStudioImageCandidate({enabled:true,approvedLimit:limit,readDraft,
         generate:makeStudioOpenAIImageGenerator(axios.post,key),
         reserve:makeStudioImageLedger(BlogPost.db.collection("studio_image_budget")),
-        storePermanent:makeStudioCloudinaryPrivateStore(cloudinary,{cloudName,apiKey,apiSecret}),
+        storePermanent:crop.storePermanent,recordCandidate:crop.recordCandidate,
         assetOrigin:"https://res.cloudinary.com",issueTransform:crop.issue,
-    });
-    return {...image,transform:async(raw,actor,signal)=>{cloudinary.config({cloud_name:cloudName,api_key:apiKey,api_secret:apiSecret,secure:true});return crop.transform(raw,actor,signal);}};
+      });
     }catch{return makeStudioImageCandidate();}
 }
 router.get("/guidelines",async(req,res)=>{
@@ -94,11 +119,23 @@ router.post("/image-candidates/transform",async(req,res)=>{
     const controller=new AbortController(),cancel=()=>controller.abort();
     req.once("aborted",cancel);res.once("close",cancel);
     try{
-        const service=imageService();
-        if(!service.transform)return res.status(503).json({success:false,code:"STUDIO_IMAGE_UNAVAILABLE",message:"Private image preparation is unavailable."});
+        const service=privateCropService();
+        if(!service?.transform)return res.status(503).json({success:false,code:"STUDIO_IMAGE_UNAVAILABLE",message:"Private image preparation is unavailable."});
         const result=await service.transform(req.body,req.auth.user,controller.signal);
         if(!controller.signal.aborted&&!res.destroyed)res.status(result.status).json(result.body);
     }catch{if(!controller.signal.aborted&&!res.destroyed)res.status(502).json({success:false,code:"STUDIO_CROP_FAILED",message:"Could not prepare the private crop. Your draft is unchanged."});}
+    finally{req.off("aborted",cancel);res.off("close",cancel);}
+});
+router.post("/image-candidates/reopen",async(req,res)=>{
+    if(req.aborted||res.destroyed)return;
+    const controller=new AbortController(),cancel=()=>controller.abort();
+    req.once("aborted",cancel);res.once("close",cancel);
+    try{
+        const service=privateCropService();
+        if(!service?.reopen)return res.status(503).json({success:false,code:"STUDIO_IMAGE_UNAVAILABLE",message:"Private image preparation is unavailable."});
+        const result=await service.reopen(req.body,req.auth.user,controller.signal);
+        if(!controller.signal.aborted&&!res.destroyed)res.status(result.status).json(result.body);
+    }catch{if(!controller.signal.aborted&&!res.destroyed)res.status(502).json({success:false,code:"STUDIO_CROP_FAILED",message:"Could not reopen the private crop. Your draft is unchanged."});}
     finally{req.off("aborted",cancel);res.off("close",cancel);}
 });
 router.post("/proposals/stream",async(req,res)=>{

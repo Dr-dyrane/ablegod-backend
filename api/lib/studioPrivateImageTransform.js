@@ -14,7 +14,7 @@ function transformations(width,height,aspect,turns){
  }
  return steps;
 }
-function makeStudioPrivateImageTransform({secret,cloudName,cloudinary,readDraft,now=Date.now}={}){
+function makeStudioPrivateImageTransform({secret,cloudName,cloudinary,readDraft,findSavedAsset,recordVariant,now=Date.now}={}){
  if(typeof secret!=='string'||!secret||typeof cloudName!=='string'||!/^[a-z0-9_-]+$/i.test(cloudName)||!cloudinary||typeof cloudinary.url!=='function'||typeof readDraft!=='function')throw Error('Private image crop not configured');
  const mac=raw=>createHmac('sha256',secret).update('ablegod-studio-private-transform-v1:').update(raw).digest();
  const error=(status,code,message)=>({status,body:{success:false,code,message}});
@@ -30,6 +30,30 @@ function makeStudioPrivateImageTransform({secret,cloudName,cloudinary,readDraft,
   if(given.length!==expected.length||!timingSafeEqual(given,expected))return null;
   try{const p=JSON.parse(Buffer.from(raw,'base64url').toString('utf8'));return validFields(p)&&Number.isSafeInteger(p.expires)&&p.expires>=now()&&p.expires<=now()+30*60*1000?p:null;}catch{return null;}
  }
+ function safeAssetUrl(value,publicId){
+  try{const u=new URL(value);return u.origin==='https://res.cloudinary.com'&&u.pathname.startsWith('/'+cloudName+'/image/authenticated/s--')&&!u.username&&!u.password&&!u.search&&!u.hash&&u.pathname.endsWith('/'+publicId+'.jpg');}catch{return false;}
+ }
+ // Reopen only the cover stored on the current owned draft. Records are written
+ // exclusively by generation/signing, not submitted metadata or arbitrary URLs.
+ async function reopen(raw,actor,signal){
+  if(!actor||!['author','admin'].includes(actor.role)||!String(actor.id??''))return error(403,'STUDIO_ROLE_REQUIRED','Author or admin access is required.');
+  if(signal?.aborted)return error(409,'STUDIO_IMAGE_CANCELLED','Request cancelled.');
+  if(!raw||typeof raw!=='object'||Array.isArray(raw)||Object.keys(raw).some(k=>!['documentId','revision'].includes(k))||typeof raw.documentId!=='string'||!ID.test(raw.documentId)||!Number.isSafeInteger(raw.revision)||raw.revision<1)return error(400,'STUDIO_CROP_INVALID','Save the draft before editing the private image.');
+  const missing=()=>error(404,'STUDIO_CROP_NOT_FOUND','This saved image is not available for re-cropping.');
+  try{
+   const d=await readDraft(raw.documentId,{actor,signal});
+   if(signal?.aborted)return error(409,'STUDIO_IMAGE_CANCELLED','Request cancelled.');
+   if(!d||d.status!=='draft'||!String(d.ownerId??'')||(actor.role!=='admin'&&String(d.ownerId)!==String(actor.id)))return missing();
+   if(d.document?.schemaVersion!==1||d.document.documentId!==raw.documentId||d.document.revision!==raw.revision)return error(409,'STUDIO_STALE_DRAFT','The saved draft changed. Reload before editing the image.');
+   if(typeof d.image!=='string'||typeof findSavedAsset!=='function')return missing();
+   const record=await findSavedAsset({documentId:raw.documentId,url:d.image,signal});
+   if(signal?.aborted)return error(409,'STUDIO_IMAGE_CANCELLED','Request cancelled.');
+   const p={actorId:String(actor.id),documentId:raw.documentId,revision:raw.revision,requestId:record?.requestId,publicId:record?.publicId,version:record?.version,width:record?.width,height:record?.height};
+   const variant=record?.variants?.find?.(v=>v.url===d.image);
+   if(!record||record.documentId!==raw.documentId||!validFields(p)||!safeAssetUrl(record.originalUrl,p.publicId)||!variant||!safeAssetUrl(variant.url,p.publicId)||!Object.hasOwn(ASPECTS,variant.aspect)||!Number.isInteger(variant.turns)||variant.turns<0||variant.turns>3)return missing();
+   return {status:200,body:{success:true,candidate:{schemaVersion:1,requestId:p.requestId,documentId:p.documentId,revision:p.revision,url:record.originalUrl,savedUrl:d.image,aspect:variant.aspect,turns:variant.turns,cropToken:issue(p)}}};
+  }catch{return error(502,'STUDIO_CROP_FAILED','Could not reopen the private crop. Your draft is unchanged.');}
+ }
  async function transform(raw,actor,signal){
   if(!actor||!['author','admin'].includes(actor.role)||!String(actor.id??''))return error(403,'STUDIO_ROLE_REQUIRED','Author or admin access is required.');
   if(signal?.aborted)return error(409,'STUDIO_IMAGE_CANCELLED','Request cancelled.');
@@ -44,11 +68,12 @@ function makeStudioPrivateImageTransform({secret,cloudName,cloudinary,readDraft,
    const steps=transformations(p.width,p.height,raw.aspect,raw.turns);
    const signed=cloudinary.url(p.publicId,{cloud_name:cloudName,secure:true,type:'authenticated',resource_type:'image',format:'jpg',version:p.version,sign_url:true,analytics:false,...(steps.length?{transformation:steps}:{})});
    const url=new URL(signed);
-   if(url.origin!=='https://res.cloudinary.com'||!url.pathname.startsWith('/'+cloudName+'/image/authenticated/s--')||url.username||url.password||url.search||url.hash||!url.pathname.endsWith('/'+p.publicId+'.jpg'))throw Error('Invalid signed delivery');
+   if(!safeAssetUrl(url.href,p.publicId))throw Error('Invalid signed delivery');
+   if(typeof recordVariant==='function'&&!await recordVariant({documentId:p.documentId,requestId:p.requestId,publicId:p.publicId,variant:{url:url.href,aspect:raw.aspect,turns:raw.turns},signal}))throw Error('Private crop record not confirmed');
    if(signal?.aborted)return error(409,'STUDIO_IMAGE_CANCELLED','Request cancelled.');
    return {status:200,body:{success:true,candidate:{schemaVersion:1,requestId:p.requestId,documentId:p.documentId,revision:p.revision,url:url.href}}};
   }catch{return error(502,'STUDIO_CROP_FAILED','Could not prepare the private crop. Your draft is unchanged.');}
  }
- return {issue,transform};
+ return {issue,transform,reopen};
 }
 module.exports={makeStudioPrivateImageTransform,transformations};
