@@ -50,3 +50,14 @@ test("real Mongo: paid ledger atomic cap and duplicate request, no provider call
  const record=await mongoose.connection.collection("studio_ai_budget").findOne({_id:"studio-anthropic-pilot-v1"});assert.equal(record.used,2);assert.equal(record.requests.length,2);
  const caps=await request(app).get("/api/ai/studio/capabilities").set("Authorization",token(actor)).expect(200);assert.equal(caps.body.generation.state,"unavailable");assert.equal(caps.body.imageGeneration.state,"unavailable");
 });
+test("real Mongo: author-only writing preferences persist independently and never expose another owner",async()=>{
+ const alice={voice:"warm",spelling:"uk",sentenceLength:"concise"};
+ const bob={voice:"direct",spelling:"us",sentenceLength:"preserve"};
+ const path="/api/ai/studio/guidelines";
+ await Promise.all([write("put",path,alice,actor).expect(200),write("put",path,bob,other).expect(200)]);
+ const a=await request(app).get(path).set("Authorization",token(actor)).expect(200);
+ const b=await request(app).get(path).set("Authorization",token(other)).expect(200);
+ assert.deepEqual(a.body.guidelines,alice);assert.deepEqual(b.body.guidelines,bob);
+ await write("put",path,{...alice,ownerId:other},actor).expect(400);
+ await request(app).get(path).set("Authorization",token("member")).expect(403);
+});

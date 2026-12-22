@@ -24,7 +24,8 @@ User.find = async () => users;
 const record = {id:123,status:"draft",studioOwnerId:"author-A",studioDocument:{schemaVersion:1,documentId:"123",revision:5,blocks:[{id:"a",type:"paragraph",data:{text:"A long paragraph.  "}},{id:"rich",type:"paragraph",data:{text:"<b>private marketing copy</b>"}}]}};
 BlogPost.findOne = (q) => ({select(){return this},maxTimeMS(){return this},lean:async()=>q.id===record.id && record.status===q.status && (!q.studioOwnerId||q.studioOwnerId===record.studioOwnerId)?record:null});
 let reservations = {used:0, requests:[]};
-BlogPost.db.collection = (name) => {assert.equal(name,"studio_ai_budget");return { async updateOne(q,v,options) {if(options?.upsert)return {modifiedCount:0}; if(reservations.used>=q.used.$lt||reservations.requests.includes(q.requests.$ne))return {modifiedCount:0};reservations.used+=v.$inc.used;reservations.requests.push(v.$push.requests);return {modifiedCount:1}; } }};
+const preferences=new Map();
+BlogPost.db.collection = (name) => {if(name==="studio_editorial_guidelines")return {findOne:async(q)=>preferences.get(q._id)||null,updateOne:async(q,v)=>{preferences.set(q._id,v.$set);return {modifiedCount:1}}};assert.equal(name,"studio_ai_budget");return { async updateOne(q,v,options) {if(options?.upsert)return {modifiedCount:0}; if(reservations.used>=q.used.$lt||reservations.requests.includes(q.requests.$ne))return {modifiedCount:0};reservations.used+=v.$inc.used;reservations.requests.push(v.$push.requests);return {modifiedCount:1}; } }};
 const requests=[];
 let providerMode = "ok";
 const axiosMock = {async post(url,payload,config){requests.push({url,payload,config});if(providerMode==="timeout")throw Object.assign(new Error("private fixture"),{code:"ECONNABORTED"});return {data:{stop_reason:"end_turn",content:[{type:"text",text:"A tighter paragraph."}]}};}};
@@ -76,3 +77,66 @@ test("cancel before generator result doesn't return an applyable proposal",async
  const returned=await awaited;assert.equal(returned.body.code,"STUDIO_CANCELLED");assert.equal(returned.body.proposal,undefined);
 });
 
+
+test("writing preferences are private, validated and owner scoped, no generation",async()=>{
+ const custom={voice:"warm",spelling:"uk",sentenceLength:"concise"};
+ await request(app).get("/api/ai/studio/guidelines").expect(401);
+ await request(app).get("/api/ai/studio/guidelines").set("Authorization",token("member")).expect(403);
+ await request(app).put("/api/ai/studio/guidelines").set("Authorization",token("author-A")).send({...custom,ownerId:"author-B"}).expect(400);
+ const saved=await request(app).put("/api/ai/studio/guidelines").set("Authorization",token("author-A")).send(custom).expect(200);
+ assert.deepEqual(saved.body.guidelines,custom);
+ assert.deepEqual((await request(app).get("/api/ai/studio/guidelines").set("Authorization",token("author-A")).expect(200)).body.guidelines,custom);
+ assert.deepEqual((await request(app).get("/api/ai/studio/guidelines").set("Authorization",token("author-B")).expect(200)).body.guidelines,{voice:"preserve",spelling:"preserve",sentenceLength:"preserve"});
+});
+test("image candidate and private crop routes bind actor, exact saved revision and real SDK URL; no provider traffic",async()=>{
+ const {v2:cloudinary}=require("cloudinary");
+ const JPEG=Buffer.from([255,216,255,0,0,0,0,0,0,0,255,217]);
+ const previousCollection=BlogPost.db.collection,previousPost=require("axios").post,previousUpload=cloudinary.uploader.upload_stream;
+ let providerCalls=0,uploadCalls=0,used=0;
+ try{
+  const endpoint="/api/ai/studio/image-candidates";
+  const body={requestId:"fixture-image-0001",documentId:"123",revision:5,confirmSpend:true};
+  await request(app).post(endpoint).set("Authorization",token("author-A")).send(body).expect(503);
+  Object.assign(process.env,{AUTHOR_STUDIO_OPENAI_API_KEY:"fixture-image-key",ABLEGOD_STUDIO_IMAGE_ENABLED:"true",ABLEGOD_STUDIO_IMAGE_REQUEST_LIMIT:"1",CLOUDINARY_CLOUD_NAME:"fixture",CLOUDINARY_API_KEY:"fake-key",CLOUDINARY_API_SECRET:"fake-secret"});
+  // The fake authorized draft deliberately has a real title only in this test.
+  record.title="A studio announcement";
+  BlogPost.db.collection=name=>name==="studio_image_budget"?{async updateOne(q,v,opt){if(opt.upsert)return {modifiedCount:0};if(used>=1)return {modifiedCount:0};used++;return {modifiedCount:1};}}:previousCollection(name);
+  require("axios").post=async(url,body,config)=>{providerCalls++;assert.equal(url,"https://api.openai.com/v1/images/generations");assert.equal(body.n,1);assert.equal(config.maxRedirects,0);return {data:{data:[{b64_json:JPEG.toString("base64")}]}};};
+  cloudinary.uploader.upload_stream=(opt,cb)=>({on(){},end(){uploadCalls++;assert.equal(opt.type,"authenticated");cb(null,{public_id:opt.public_id,type:"authenticated",resource_type:"image",format:"jpg",version:123,width:1536,height:1024});}});
+  await request(app).post(endpoint).set("Authorization",token("author-B")).send(body).expect(404);
+  assert.equal(providerCalls,0);
+  const result=await request(app).post(endpoint).set("Authorization",token("author-A")).send(body).expect(200);
+  assert.equal(providerCalls,1);assert.equal(uploadCalls,1);
+  const c=result.body.candidate;assert.equal(typeof c.cropToken,"string");assert.match(c.url,/\/image\/authenticated\/s--/);assert.equal(new URL(c.url).search,"");
+  const crop={cropToken:c.cropToken,documentId:"123",revision:5,aspect:"1:1",turns:1};
+  await request(app).post(endpoint+"/transform").set("Authorization",token("author-B")).send(crop).expect(404);
+  const variant=await request(app).post(endpoint+"/transform").set("Authorization",token("author-A")).send(crop).expect(200);
+  assert.match(variant.body.candidate.url,/\/a_90\/c_crop,g_center,h_1024,w_1024\//);
+  assert.equal(providerCalls,1);assert.equal(uploadCalls,1);assert.equal(record.studioDocument.revision,5);
+ }finally{
+  BlogPost.db.collection=previousCollection;require("axios").post=previousPost;cloudinary.uploader.upload_stream=previousUpload;delete record.title;
+  for(const k of ["AUTHOR_STUDIO_OPENAI_API_KEY","ABLEGOD_STUDIO_IMAGE_ENABLED","ABLEGOD_STUDIO_IMAGE_REQUEST_LIMIT","CLOUDINARY_CLOUD_NAME","CLOUDINARY_API_KEY","CLOUDINARY_API_SECRET"])delete process.env[k];
+ }
+});
+test("actual authenticated streaming route emits deltas and final typed result with one reservation",async()=>{
+ const {Readable}=require("node:stream");
+ const prev=require("axios").post;const previous=reservations;reservations={used:0,requests:[]};let calls=0;
+ try{
+  require("axios").post=async(_url,payload,opts)=>{
+   calls++;assert.equal(payload.stream,true);assert.equal(opts.responseType,"stream");
+   const events=[{type:"message_start",message:{content:[]}},{type:"content_block_start",index:0,content_block:{type:"text",text:""}},{type:"content_block_delta",index:0,delta:{type:"text_delta",text:"A tighter "}},{type:"content_block_delta",index:0,delta:{type:"text_delta",text:"paragraph."}},{type:"content_block_stop",index:0},{type:"message_delta",delta:{stop_reason:"end_turn"}},{type:"message_stop"}];
+   return {data:Readable.from(events.map(e=>Buffer.from("data: "+JSON.stringify(e)+"\n\n")))};
+  };
+  const path="/api/ai/studio/proposals/stream",body={...base,requestId:"fixture-stream",action:"tighten",confirmSpend:true};
+  await request(app).post(path).send(body).expect(401);
+  await request(app).post(path).set("Authorization",token("member")).send(body).expect(403);
+  const response=await request(app).post(path).set("Authorization",token("author-A")).send(body).expect(200);
+  assert.match(response.headers["content-type"],/application\/x-ndjson/);
+  const events=response.text.trim().split("\n").map(JSON.parse);
+  assert.deepEqual(events.slice(0,-1).map(x=>x.text),["A tighter ","paragraph."]);
+  const final=events.at(-1);assert.equal(final.status,200);assert.equal(final.body.proposal.operations[0].text,"A tighter paragraph.");
+  assert.equal(calls,1);assert.equal(reservations.used,1);
+  const replay=await request(app).post(path).set("Authorization",token("author-A")).send(body).expect(200);
+  assert.equal(JSON.parse(replay.text.trim()).status,429);assert.equal(calls,1);
+ }finally{require("axios").post=prev;reservations=previous;}
+});

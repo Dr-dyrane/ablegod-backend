@@ -10,6 +10,8 @@ const { makeStudioEditorial, makeAnthropicStudioGenerator, makeStudioPaidLedger 
 const {makeStudioImageCandidate,makeStudioImageLedger}=require("../lib/studioImageCandidate");
 const {makeStudioOpenAIImageGenerator,makeStudioCloudinaryPrivateStore}=require("../lib/studioOpenAIImage");
 const {v2:cloudinary}=require("cloudinary");
+const {makeStudioGuidelines,validateGuidelines}=require("../lib/studioGuidelines");
+const {makeStudioPrivateImageTransform}=require("../lib/studioPrivateImageTransform");
 const router = express.Router();
 router.use((_req, res, next) => {
     res.set("Cache-Control", "no-store");
@@ -26,15 +28,17 @@ async function readDraft(documentId, { actor, signal }) {
     return draft ? { ownerId: draft.studioOwnerId, status: draft.status, title: draft.title, category: draft.category, document: draft.studioDocument } : null;
 }
 
-function service() {
+function guidelinesService(){return makeStudioGuidelines(BlogPost.db.collection("studio_editorial_guidelines"));}
+function service(stream=false) {
     const key = process.env.ANTHROPIC_API_KEY?.trim();
     const configuredLimit = process.env.ABLEGOD_STUDIO_PAID_REQUEST_LIMIT || "";
     const limit = /^[1-9]\d?$/.test(configuredLimit) ? Number(configuredLimit) : 0;
     const enabled = isAiEnabled() && process.env.ABLEGOD_STUDIO_PAID_ENABLED === "true" && key && limit > 0 && limit <= 20;
     return makeStudioEditorial({
         readDraft,
+        readGuidelines:ownerId=>guidelinesService().read(ownerId),
         approvedLimit: enabled ? limit : 0,
-        generate: enabled ? makeAnthropicStudioGenerator(axios.post, key) : undefined,
+        generate: enabled ? makeAnthropicStudioGenerator(axios.post, key,{stream}) : undefined,
         reservePaid: enabled ? makeStudioPaidLedger(BlogPost.db.collection("studio_ai_budget")) : undefined,
     });
 }
@@ -50,14 +54,29 @@ function imageService(){
     const apiKey=process.env.CLOUDINARY_API_KEY?.trim();
     const apiSecret=process.env.CLOUDINARY_API_SECRET?.trim();
     if(!isAiEnabled()||process.env.ABLEGOD_STUDIO_IMAGE_ENABLED!=="true"||!key||!limit||!cloudName||!apiKey||!apiSecret)return makeStudioImageCandidate();
-    try{return makeStudioImageCandidate({enabled:true,approvedLimit:limit,readDraft,
+    try{
+      // SDK signing is local; never mutate or publish a candidate asset.
+      const crop=makeStudioPrivateImageTransform({secret:apiSecret,cloudName,cloudinary,readDraft});
+      const image=makeStudioImageCandidate({enabled:true,approvedLimit:limit,readDraft,
         generate:makeStudioOpenAIImageGenerator(axios.post,key),
         reserve:makeStudioImageLedger(BlogPost.db.collection("studio_image_budget")),
         storePermanent:makeStudioCloudinaryPrivateStore(cloudinary,{cloudName,apiKey,apiSecret}),
-        assetOrigin:"https://res.cloudinary.com",
-    });}catch{return makeStudioImageCandidate();}
+        assetOrigin:"https://res.cloudinary.com",issueTransform:crop.issue,
+    });
+    return {...image,transform:async(raw,actor,signal)=>{cloudinary.config({cloud_name:cloudName,api_key:apiKey,api_secret:apiSecret,secure:true});return crop.transform(raw,actor,signal);}};
+    }catch{return makeStudioImageCandidate();}
 }
-router.get("/capabilities", (_req, res) => res.json({...service().capabilities(),imageGeneration:imageService().capabilities()}));
+router.get("/guidelines",async(req,res)=>{
+    try{res.json({success:true,guidelines:await guidelinesService().read(req.auth.user.id)});}
+    catch{res.status(503).json({success:false,message:"Writing preferences are unavailable."});}
+});
+router.put("/guidelines",async(req,res)=>{
+    const clean=validateGuidelines(req.body);
+    if(!clean)return res.status(400).json({success:false,message:"Choose supported writing preferences."});
+    try{const guidelines=await guidelinesService().save(req.auth.user.id,clean);if(!guidelines)return res.status(400).json({success:false,message:"Could not save preferences."});res.json({success:true,guidelines});}
+    catch{res.status(503).json({success:false,message:"Could not save writing preferences."});}
+});
+router.get("/capabilities", (_req, res) => res.json({...service().capabilities(),streaming:true,imageGeneration:imageService().capabilities()}));
 router.post("/image-candidates",async(req,res)=>{
     if(req.aborted||res.destroyed)return;
     const controller=new AbortController();
@@ -69,6 +88,31 @@ router.post("/image-candidates",async(req,res)=>{
     }catch{
         if(!controller.signal.aborted&&!res.destroyed)res.status(503).json({success:false,code:"STUDIO_IMAGE_UNAVAILABLE",message:"Draft image generation is temporarily unavailable."});
     }finally{req.off("aborted",cancel);res.off("close",cancel);}
+});
+router.post("/image-candidates/transform",async(req,res)=>{
+    if(req.aborted||res.destroyed)return;
+    const controller=new AbortController(),cancel=()=>controller.abort();
+    req.once("aborted",cancel);res.once("close",cancel);
+    try{
+        const service=imageService();
+        if(!service.transform)return res.status(503).json({success:false,code:"STUDIO_IMAGE_UNAVAILABLE",message:"Private image preparation is unavailable."});
+        const result=await service.transform(req.body,req.auth.user,controller.signal);
+        if(!controller.signal.aborted&&!res.destroyed)res.status(result.status).json(result.body);
+    }catch{if(!controller.signal.aborted&&!res.destroyed)res.status(502).json({success:false,code:"STUDIO_CROP_FAILED",message:"Could not prepare the private crop. Your draft is unchanged."});}
+    finally{req.off("aborted",cancel);res.off("close",cancel);}
+});
+router.post("/proposals/stream",async(req,res)=>{
+    if(req.aborted||res.destroyed)return;
+    const controller=new AbortController(),cancel=()=>controller.abort();
+    req.once("aborted",cancel);res.once("close",cancel);
+    res.set({"Content-Type":"application/x-ndjson; charset=utf-8","X-Accel-Buffering":"no","Cache-Control":"no-store"});
+    res.flushHeaders();
+    const write=value=>{if(!controller.signal.aborted&&!res.destroyed)res.write(JSON.stringify(value)+"\n");};
+    try{
+        const result=await service(true).propose(req.body,req.auth.user,controller.signal,text=>write({type:"delta",text}));
+        write({type:"result",status:result.status,body:result.body});
+    }catch{write({type:"result",status:503,body:{success:false,code:"STUDIO_EDITORIAL_UNAVAILABLE",message:"Editorial assistance is temporarily unavailable."}});}
+    finally{req.off("aborted",cancel);res.off("close",cancel);if(!controller.signal.aborted&&!res.destroyed)res.end();}
 });
 router.post("/proposals", async (req, res) => {
     if (req.aborted || res.destroyed) return;

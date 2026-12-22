@@ -47,10 +47,10 @@ function makeStudioCloudinaryPrivateStore(cloudinary,{cloudName,apiKey,apiSecret
    }catch{done(Error('Private storage failed'));}
   });
   if(signal?.aborted||uploaded?.public_id!==publicId||uploaded?.type!=='authenticated'||uploaded?.resource_type!=='image'||uploaded?.format!=='jpg'||!Number.isSafeInteger(uploaded?.version)||uploaded.version<1)throw Error('Private asset not confirmed');
-  const signed=cloudinary.url(publicId,{cloud_name:cloudName,secure:true,type:'authenticated',resource_type:'image',format:'jpg',version:uploaded.version,sign_url:true});
+  const signed=cloudinary.url(publicId,{cloud_name:cloudName,secure:true,type:'authenticated',resource_type:'image',format:'jpg',version:uploaded.version,sign_url:true,analytics:false});
   const url=new URL(signed);
   if(url.origin!=='https://res.cloudinary.com'||!url.pathname.startsWith('/'+cloudName+'/image/authenticated/s--')||url.username||url.password||url.search||url.hash||!url.pathname.endsWith('/'+publicId+'.jpg'))throw Error('Authenticated delivery not confirmed');
-  return {url:url.href};
+  return {url:url.href,publicId,version:uploaded.version,width:uploaded.width,height:uploaded.height};
  };
 }
 module.exports={makeStudioOpenAIImageGenerator,makeStudioCloudinaryPrivateStore,MODEL};
