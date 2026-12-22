@@ -9,6 +9,7 @@ const { v2: cloudinary } = require("cloudinary");
 
 const router = express.Router();
 router.use((_req, res, next) => { res.set("Cache-Control", "no-store"); next(); });
+router.use("/studio",require("./studioEditorial"));
 router.use(requireAiEnabled);
 
 const DEFAULT_AI_SETTINGS = {

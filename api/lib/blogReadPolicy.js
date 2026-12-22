@@ -1,5 +1,5 @@
 // The browser is not a publication boundary. Apply visibility in the database query.
-const PUBLIC_BLOG_FIELDS = "id title excerpt content category subcategory date readTime comments image videoUrl author status likes downloads tags -_id";
+const PUBLIC_BLOG_FIELDS = "id title excerpt content category subcategory date readTime comments image featuredImageMeta videoUrl author status likes downloads tags -_id";
 const PUBLISHED = Object.freeze({ status: "published" });
 const MAX_QUERY_LENGTH = 160;
 const MAX_TAG_LENGTH = 80;

@@ -7,6 +7,32 @@ const { sendNewsletterEmail } = require("../../utils/mailer");
 const { authenticateOptional, requireAdminOrAuthor } = require("../middleware/auth");
 const { PUBLISHED, PUBLIC_BLOG_FIELDS, blogReadScope, readSearchText, readTagFilter, keywordFilter } = require("../lib/blogReadPolicy");
 
+const { studioRoutes } = require("./studioDocuments");
+const { canUseStudio, InvalidDocument, isStudioId, normalizeDraftMetadata } = require("../lib/studioDocument");
+router.use(studioRoutes(BlogPost, requireAdminOrAuthor));
+
+const postFields = ["id", "title", "excerpt", "content", "category", "subcategory", "date", "readTime",
+	"comments", "image", "videoUrl", "featuredImageMeta", "author", "status", "likes", "downloads", "tags"];
+function legacyPayload(body) {
+	const result = Object.fromEntries(postFields.filter(key => Object.hasOwn(body ?? {}, key)).map(key => [key, body[key]]));
+	if (Object.hasOwn(result,"featuredImageMeta")) {
+		Object.assign(result, normalizeDraftMetadata({featuredImageMeta:result.featuredImageMeta,
+			...(Object.hasOwn(result,"image") ? {image:result.image} : {})},false));
+	}
+	return result;
+}
+function findLegacyWriteTarget(id) {
+	return BlogPost.findOne({id:Number(id)}).select("+studioOwnerId +studioDocument +studioSavedAt");
+}
+function legacyWriteMatches(post) {
+	return {_id:post._id, status:post.status === undefined ? {$exists:false} : {$eq:post.status},
+		...(post.studioDocument ?
+			{"studioDocument.revision":post.studioDocument.revision} : {studioDocument:{$exists:false}})};
+}
+function legacyWriteAllowed(post, actor) {
+	return (!post.studioOwnerId && !post.studioDocument) || canUseStudio(post, actor);
+}
+
 const isStreamPostPayload = (payload = {}) => {
 	try {
 		const subcategory = String(payload.subcategory || "").trim().toLowerCase();
@@ -73,7 +99,9 @@ router.get("/", authenticateOptional, async (req, res) => {
 
 router.post("/", ...requireAdminOrAuthor, async (req, res) => {
 	try {
-		const newPost = new BlogPost(req.body);
+		const payload = legacyPayload(req.body);
+		if (isStudioId(payload.id)) return res.status(422).json({error:"Reserved Studio post ID"});
+		const newPost = new BlogPost({...payload, studioOwnerId:String(req.auth.user.id)});
 		const savedPost = await newPost.save();
 
 		// ✅ Only send newsletter if status is explicitly 'published'
@@ -97,6 +125,7 @@ router.post("/", ...requireAdminOrAuthor, async (req, res) => {
 
 		res.status(201).json(savedPost);
 	} catch (error) {
+		if (error instanceof InvalidDocument) return res.status(422).json({error:error.message});
 		console.error("Error creating post:", error);
 		res.status(500).json({ error: "Error creating post" });
 	}
@@ -116,28 +145,45 @@ router.get("/subcategory/:subcategory", authenticateOptional, async (req, res) =
 
 router.put("/:id", ...requireAdminOrAuthor, async (req, res) => {
 	try {
-		const post = await BlogPost.findOne({ id: Number(req.params.id) });
-		if (!post) {
+		const post = await findLegacyWriteTarget(req.params.id);
+		if (!post || !legacyWriteAllowed(post, req.auth.user)) {
 			return res.status(404).json({ error: "Post not found" });
 		}
-
+		const payload = legacyPayload(req.body);
+		if (isStudioId(payload.id) && Number(payload.id) !== post.id) return res.status(422).json({error:"Reserved Studio post ID"});
 		const previousStatus = post.status;
-		const updatedPost = await BlogPost.findByIdAndUpdate(
-			post._id,
-			{ ...req.body },
-			{ new: true }
-		);
+		if (post.studioDocument && Object.hasOwn(payload,"status") && payload.status !== previousStatus &&
+			req.body?.studioExpectedRevision !== post.studioDocument.revision) {
+			return res.status(409).json({code:"STUDIO_REVISION_CONFLICT",error:"Reload the current Studio revision before changing the post status."});
+		}
+		if (post.studioDocument && ((Object.hasOwn(payload, "content") && payload.content !== post.content) ||
+			(Object.hasOwn(payload, "id") && Number(payload.id) !== post.id))) {
+			return res.status(409).json({code:"STUDIO_CANONICAL_CONTENT", error:"Use Studio to edit this draft’s content."});
+		}
+		if (post.studioDocument) { delete payload.content; delete payload.id; }
+		const updatedPost = await BlogPost.findOneAndUpdate(legacyWriteMatches(post), {
+			$set:post.studioDocument ? {...payload,studioSavedAt:new Date()} : payload,
+			...(post.studioDocument ? {
+				$inc:{"studioDocument.revision":1},
+				$push:{studioHistory:{$each:[{
+					revision:post.studioDocument.revision,
+					document:post.studioDocument,
+					savedAt:post.studioSavedAt ?? null
+				}],$slice:-20}},
+			} : {}),
+		}, {new:true});
+		if (!updatedPost) return res.status(409).json({code:"STUDIO_REVISION_CONFLICT", error:"Reload the post before updating it."});
 
 		// ✅ Check if post is being published for the first time or re-published from a non-published state
 		const newsletterPayload = {
 			...(updatedPost && typeof updatedPost.toObject === "function"
 				? updatedPost.toObject()
 				: updatedPost || {}),
-			...req.body,
+			...payload,
 		};
 		if (
 			previousStatus !== 'published' &&
-			req.body.status === 'published' &&
+			payload.status === 'published' &&
 			!isStreamPostPayload(newsletterPayload)
 		) {
 			const { title, excerpt, image } = updatedPost;
@@ -157,6 +203,7 @@ router.put("/:id", ...requireAdminOrAuthor, async (req, res) => {
 
 		res.json(updatedPost);
 	} catch (error) {
+		if (error instanceof InvalidDocument) return res.status(422).json({error:error.message});
 		console.error("Error updating post:", error);
 		res.status(500).json({ error: "Error updating post" });
 	}
@@ -164,12 +211,12 @@ router.put("/:id", ...requireAdminOrAuthor, async (req, res) => {
 
 router.delete("/:id", ...requireAdminOrAuthor, async (req, res) => {
 	try {
-		const post = await BlogPost.findOne({ id: Number(req.params.id) });
-		if (!post) {
+		const post = await findLegacyWriteTarget(req.params.id);
+		if (!post || !legacyWriteAllowed(post, req.auth.user)) {
 			return res.status(404).json({ error: "Post not found" });
 		}
-
-		await BlogPost.findByIdAndDelete(post._id); // Use _id for deletion
+		const deleted = await BlogPost.deleteOne(legacyWriteMatches(post));
+		if (!deleted.deletedCount) return res.status(409).json({code:"STUDIO_REVISION_CONFLICT", error:"Reload the post before deleting it."});
 		res.json({ message: "Post deleted successfully" });
 	} catch (error) {
 		console.error("Error deleting post:", error);
