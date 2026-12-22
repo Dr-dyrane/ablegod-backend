@@ -14,13 +14,13 @@ function makeStudioImageCandidate({enabled=false,approvedLimit=0,readDraft,reser
  async function propose(raw,actor,signal){
   if(!actor||!['author','admin'].includes(actor.role)||!String(actor.id??''))return reply(403,'STUDIO_ROLE_REQUIRED','Author or admin access is required.');
   if(!ready)return unavailable();
-  if(!raw||typeof raw!=='object'||Array.isArray(raw)||Object.keys(raw).some(k=>!['requestId','documentId','revision','confirmSpend'].includes(k))||typeof raw.requestId!=='string'||!REQ.test(raw.requestId)||typeof raw.documentId!=='string'||!ID.test(raw.documentId)||!Number.isSafeInteger(Number(raw.documentId))||!Number.isSafeInteger(raw.revision)||raw.revision<1||raw.confirmSpend!==true)return reply(400,'STUDIO_IMAGE_INVALID','Save the current draft and confirm one image generation request.');
+  if(!raw||typeof raw!=='object'||Array.isArray(raw)||Object.keys(raw).some(k=>!['requestId','documentId','revision','confirmSpend','visualConcept'].includes(k))||typeof raw.requestId!=='string'||!REQ.test(raw.requestId)||typeof raw.documentId!=='string'||!ID.test(raw.documentId)||!Number.isSafeInteger(Number(raw.documentId))||!Number.isSafeInteger(raw.revision)||raw.revision<1||raw.confirmSpend!==true||(raw.visualConcept!==undefined&&(typeof raw.visualConcept!=='string'||!raw.visualConcept.trim()||raw.visualConcept.length>800)))return reply(400,'STUDIO_IMAGE_INVALID','Save the current draft and confirm one image generation request.');
   const {requestId,documentId,revision}=raw;
   const eligible=d=>d&&d.status==='draft'&&String(d.ownerId??'')&&(actor.role==='admin'||String(d.ownerId)===String(actor.id))&&d.document?.schemaVersion===1&&d.document.documentId===documentId&&Array.isArray(d.document.blocks);
   const read=()=>bounded(s=>readDraft(documentId,{actor,signal:s}),signal,3300),stale=()=>reply(409,'STUDIO_STALE_DRAFT','The saved draft changed. Reload before generating another image.');
   try{
    if(signal?.aborted)return cancelled();const draft=await read();if(!eligible(draft))return reply(404,'STUDIO_DRAFT_NOT_FOUND','Draft not found.');if(draft.document.revision!==revision)return stale();
-   const brief=imageBrief(draft);if(!brief)return reply(422,'STUDIO_IMAGE_NO_BRIEF','Save a title before generating an image.');
+   const brief=imageBrief(draft);if(brief&&raw.visualConcept)brief.visualConcept=clean(raw.visualConcept,800);if(!brief)return reply(422,'STUDIO_IMAGE_NO_BRIEF','Save a title before generating an image.');
    const reserved=await bounded(s=>reserve({actorId:String(actor.id),requestId,limit:approvedLimit,signal:s}),signal,3300);if(!reserved)return reply(429,'STUDIO_IMAGE_CAP','This request was already used or the image generation limit has been reached.');
    const generated=await bounded(s=>generate(brief,{signal:s}),signal,45000);
    const contentType=imageKind(generated?.bytes);if(!contentType||contentType!==generated.contentType)return reply(502,'STUDIO_IMAGE_BAD_OUTPUT','No usable image came back. The draft is unchanged.');
